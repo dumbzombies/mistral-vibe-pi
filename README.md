@@ -92,7 +92,8 @@ Keys are read from, in order: the request's `Authorization` header, `MISTRAL_VIB
 Provider missing from `/model`: the extension failed to load; run `omp plugin doctor` or
 start `pi` once from a terminal to see the error.
 Chat works but quota fails: the key came from the request header only; re-run `/login`.
-The model list is empty in `pi`: run `/login` once; `pi` only shows models from providers you have credentials for.
+The model list is empty in `pi`: run `/login` once; `pi` only shows models from providers
+you have credentials for.
 
 ## Tests
 
