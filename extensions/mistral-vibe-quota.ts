@@ -133,7 +133,7 @@ function rec(value: unknown): Rec | undefined {
 }
 
 function vibeVersion(): string {
-  return process.env.MISTRAL_VIBE_VERSION || "3.1.4";
+  return process.env.MISTRAL_VIBE_VERSION || "3.1.5";
 }
 
 function userAgent(): string {
@@ -277,12 +277,13 @@ function reasoningText(content: unknown): string {
   return out;
 }
 
-// Measured on the live endpoint (each row is the accepted set; everything else
-// 400s). Reasoning tokens are billed against `max_tokens`, so a level that
-// starves output is a real failure mode: at effort=high the same prompt that
-// produced 12.5k characters of text at effort=low spent 16379 of 16384 tokens
-// on reasoning and returned zero visible text. Unknown levels therefore map to
-// the nearest *safe* level rather than the most expensive one.
+// Measured on the live endpoint (2026-11-27; each table value is the nearest
+// accepted wire level, never an escalation). Any level outside a model's set
+// fails the whole turn with 400/422. Reasoning tokens are billed against
+// `max_tokens`, so a level that starves output is a real failure mode: at
+// effort=high the same prompt that produced 12.5k characters of text at
+// effort=low spent 16379 of 16384 tokens on reasoning and returned zero visible
+// text. Unknown levels therefore map to the weakest accepted level.
 //
 //   zai-glm-5-3[-flash]      low high max
 //   deepseek-v4-1-flash-1017 none low high xhigh max
@@ -299,33 +300,40 @@ const GLM_EFFORT: Record<string, string> = {
   high: "high",
   xhigh: "high",
   max: "max",
+  ultra: "max",
 };
 const DEEPSEEK_EFFORT: Record<string, string> = {
   off: "none",
+  none: "none",
   minimal: "none",
   low: "low",
   medium: "low",
   high: "high",
   xhigh: "xhigh",
   max: "max",
+  ultra: "max",
 };
 const LARGE_EFFORT: Record<string, string> = {
   off: "low",
+  none: "low",
   minimal: "low",
   low: "low",
   medium: "medium",
   high: "high",
   xhigh: "high",
   max: "high",
+  ultra: "high",
 };
 const NO_LOW: Record<string, string> = {
   off: "none",
+  none: "none",
   minimal: "none",
   low: "none",
-  medium: "high",
+  medium: "none",
   high: "high",
   xhigh: "high",
   max: "high",
+  ultra: "high",
 };
 
 const REASONING_EFFORTS: Record<string, Record<string, string>> = {
@@ -717,15 +725,29 @@ type CatalogModel = {
   owned_by: string;
   context_length?: number;
   max_context_length?: number;
+  max_output_tokens?: number;
   capabilities: { reasoning: boolean; function_calling: boolean; vision: boolean };
 };
 
 let catalog: { models: CatalogModel[]; at: number } | null = null;
 
+// Output ceilings measured on the live endpoint (2026-11-27):
+// `mistral-large-4-0` enforces 262144 upstream ("supports at most 262144
+// completion tokens"); the other four accept anything up to 2M, so these are
+// conservative serving caps, not upstream limits.
+const MEASURED_MAX_TOKENS: Record<string, number> = {
+  "zai-glm-5-3": 131072,
+  "zai-glm-5-3-flash": 131072,
+  "deepseek-v4-1-flash-1017": 128000,
+  "mistral-large-4-0": 262144,
+  "mistral-medium-latest": 262144,
+};
+
 function catalogEntry(id: string, meta: { context?: number; caps?: Rec } = {}): CatalogModel {
   const fallback = FALLBACK_MODELS.find((m) => m.id === id);
   const context = meta.context ?? fallback?.context;
   const caps = meta.caps;
+  const output = MEASURED_MAX_TOKENS[id];
   const asBool = (a: unknown, b: unknown, c: unknown, dflt: boolean) =>
     typeof a === "boolean" ? a : typeof b === "boolean" ? b : typeof c === "boolean" ? c : dflt;
   return {
@@ -733,6 +755,7 @@ function catalogEntry(id: string, meta: { context?: number; caps?: Rec } = {}): 
     object: "model",
     owned_by: "mistral",
     ...(context ? { context_length: context, max_context_length: context } : {}),
+    ...(output ? { max_output_tokens: output } : {}),
     capabilities: {
       reasoning: asBool(caps?.reasoning, fallback?.reasoning, undefined, false),
       function_calling: asBool(caps?.function_calling, fallback?.tools, undefined, false),
@@ -1323,7 +1346,16 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
           });
         }
         if (path === "/health") {
-          return sendJson(res, 200, { ok: true, mode: serverMode(), user_agent: userAgent() });
+          // `service` is the reuse contract, same as the opencode plugin: a port
+          // answering with our own name belongs to a daemon that can be shared;
+          // anything else is a foreign listener.
+          return sendJson(res, 200, {
+            ok: true,
+            service: SERVICE,
+            mode: serverMode(),
+            port: listeningPort,
+            user_agent: userAgent(),
+          });
         }
         if (path === "/v1/models") {
           return sendJson(res, 200, { object: "list", data: await loadCatalog(token) });
@@ -1334,9 +1366,17 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
             mode: serverMode(),
             user_agent: userAgent(),
             uptime_s: Math.round((Date.now() - stats.startedAt) / 1000),
-            // Fingerprints only: the raw keys are bearer secrets and this
+            // Same shape the opencode plugin serves and bin/vibe-quota.sh reads:
+            // fingerprints only, the raw keys are bearer secrets and this
             // endpoint is reachable from any local process.
-            keys: { configured: keyPool(token).length, fingerprints: keyPool(token).map(fingerprint) },
+            keys: {
+              list: keyPool(token).map((k) => ({
+                key: fingerprint(k),
+                // Seconds still cooling after an auth rejection; 0 means usable.
+                cooldown_s: Math.max(0, Math.ceil(((cooldown.get(k) ?? 0) - Date.now()) / 1000)),
+              })),
+              writable: false,
+            },
             requests: {
               total: stats.total,
               errors: stats.errors,
@@ -1713,12 +1753,16 @@ async function quotaText(): Promise<string> {
 
 function providerModels(): ProviderModel[] {
   const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  // maxTokens: measured output ceilings (2026-11-27). `mistral-large-4-0`
+  // enforces 262144 upstream ("supports at most 262144 completion tokens");
+  // the others accept anything up to 2M, so these are conservative serving
+  // caps, not upstream limits.
   return [
-    { id: "zai-glm-5-3", name: "GLM 5.3 (Vibe)", maxTokens: 32768, vision: false, contextWindow: 1048576, thinking: GLM_EFFORT },
-    { id: "zai-glm-5-3-flash", name: "GLM 5.3 Flash (Vibe)", maxTokens: 16384, vision: true, contextWindow: 1048576, thinking: GLM_EFFORT },
-    { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash (Vibe)", maxTokens: 32768, vision: true, contextWindow: 1048576, thinking: DEEPSEEK_EFFORT },
-    { id: "mistral-large-4-0", name: "Mistral Large 4 (Vibe)", maxTokens: 32768, vision: true, contextWindow: 1048576, thinking: LARGE_EFFORT },
-    { id: "mistral-medium-latest", name: "Mistral Medium (Vibe)", maxTokens: 32768, vision: true, contextWindow: 262144, thinking: NO_LOW },
+    { id: "zai-glm-5-3", name: "GLM 5.3 (Vibe)", maxTokens: 131072, vision: false, contextWindow: 1048576, thinking: GLM_EFFORT },
+    { id: "zai-glm-5-3-flash", name: "GLM 5.3 Flash (Vibe)", maxTokens: 131072, vision: true, contextWindow: 1048576, thinking: GLM_EFFORT },
+    { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash (Vibe)", maxTokens: 128000, vision: true, contextWindow: 1048576, thinking: DEEPSEEK_EFFORT },
+    { id: "mistral-large-4-0", name: "Mistral Large 4 (Vibe)", maxTokens: 262144, vision: true, contextWindow: 1048576, thinking: LARGE_EFFORT },
+    { id: "mistral-medium-latest", name: "Mistral Medium (Vibe)", maxTokens: 262144, vision: true, contextWindow: 262144, thinking: NO_LOW },
   ].map((m) => ({
     id: m.id,
     name: m.name,

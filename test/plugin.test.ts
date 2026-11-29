@@ -289,12 +289,11 @@ describe("/login credential chain", () => {
     // many keys it sees now. Only fingerprints are exposed, never raw keys.
     const res = await fetch(`http://127.0.0.1:${process.env.MISTRAL_VIBE_PORT}/api/state`);
     const state: any = await res.json();
-    expect(state.keys.configured).toBe(2); // env key + auth.json credential
-    expect(state.keys.fingerprints).toHaveLength(2);
+    expect(state.keys.list).toHaveLength(2); // env key + auth.json credential
     // A fingerprint is a short prefix plus a hash — enough to tell keys apart,
     // never enough to reconstruct one.
-    expect(state.keys.fingerprints[1]).toMatch(/^mstrl_…[0-9a-f]{8}$/);
-    expect(new Set(state.keys.fingerprints).size).toBe(2);
+    expect(state.keys.list[1].key).toMatch(/^mstrl_…[0-9a-f]{8}$/);
+    expect(new Set(state.keys.list.map((k: any) => k.key)).size).toBe(2);
   });
 
   // omp ≥18 stores `/login` credentials in agent.db, not auth.json. Quota has no
@@ -452,9 +451,14 @@ describe("bug hunt: local server safety", () => {
     // `Access-Control-Allow-Origin: *`, so any web page could read it.
     const r = await fetch(`${base()}/api/state`);
     const s: any = await r.json();
-    expect(s.keys.list).toBeUndefined();
-    expect(s.keys.fingerprints.length).toBe(s.keys.configured);
-    for (const fp of s.keys.fingerprints) expect(fp).not.toContain(process.env.MISTRAL_VIBE_KEY!);
+    expect(Array.isArray(s.keys.list)).toBe(true);
+    for (const k of s.keys.list) {
+      // The fingerprint format is `mstrl_…<hash>`: it must never carry the key
+      // body itself.
+      expect(k.key).not.toBe(process.env.MISTRAL_VIBE_KEY);
+      expect(k.key.length).toBeLessThanOrEqual(16); // 6 chars + ellipsis + hash
+      expect(typeof k.cooldown_s).toBe("number");
+    }
     expect(r.headers.get("access-control-allow-origin")).not.toBe("*");
   });
 
@@ -568,7 +572,7 @@ describe("bug hunt: failure classification", () => {
 
   test("a network failure does not cool down the key", async () => {
     const s: any = await (await fetch(`${base()}/api/state`)).json();
-    expect(s.keys.configured).toBeGreaterThan(0);
+    expect(s.keys.list.length).toBeGreaterThan(0);
   });
 });
 
@@ -1424,6 +1428,79 @@ describe("multi-part text is concatenated, never separated", () => {
         .join("");
       expect(text).toBe("```js\nfunction f() { return 1; }\n```");
       expect(text).not.toContain("f\n()");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+describe("measured catalog (parity with hermes + opencode)", () => {
+  test("/v1/models serves max_output_tokens for the measured models only", async () => {
+    const r = await (await fetch(`${base()}/v1/models`)).json();
+    const byId = new Map(r.data.map((m: any) => [m.id, m]));
+    expect(byId.get("zai-glm-5-3").max_output_tokens).toBe(131072);
+    expect(byId.get("zai-glm-5-3-flash").max_output_tokens).toBe(131072);
+    expect(byId.get("deepseek-v4-1-flash-1017").max_output_tokens).toBe(128000);
+    expect(byId.get("mistral-large-4-0").max_output_tokens).toBe(262144);
+    expect(byId.get("mistral-medium-latest").max_output_tokens).toBe(262144);
+  });
+
+  test("the client UA is the current Vibe version", async () => {
+    const s0 = seen.length;
+    await post({ model: "zai-glm-5-3-flash", messages: [] });
+    const sent = seen.at(s0);
+    expect(sent?.ua).toBe("mistral-client-python/Mistral-Vibe/3.1.5");
+  });
+});
+
+describe("concurrency: parallel turns do not cross wires", () => {
+  const enc = new TextEncoder();
+  function slowStream(tag: string, delayMs: number): Response {
+    return new Response(
+      new ReadableStream({
+        async start(c) {
+          await new Promise((r) => setTimeout(r, delayMs));
+          for (let i = 0; i < 3; i++) {
+            c.enqueue(enc.encode(`data: ${JSON.stringify({ id: tag, choices: [{ index: 0, delta: { content: `${tag}-${i} ` }, finish_reason: null }] })}\n\n`));
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          c.enqueue(enc.encode(`data: ${JSON.stringify({ id: tag, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`));
+          c.close();
+        },
+      }),
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+  }
+  // The mock picks the stream from the body, so tag via the prompt text.
+  test("three parallel streaming turns each see only their own chunks", async () => {
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (!url.startsWith(process.env.MISTRAL_BASE!)) return prevFetch(input, init);
+      const body = JSON.parse(String(init?.body)) as { messages?: { content?: string }[] };
+      const tag = body.messages?.[0]?.content ?? "";
+      if (tag === "a") return slowStream(tag, 30);
+      if (tag === "b") return slowStream(tag, 15);
+      return slowStream(tag, 5);
+    }) as typeof fetch;
+    try {
+      const texts = await Promise.all(
+        (["a", "b", "c"] as const).map(async (tag) => {
+          const r = await post({ model: "zai-glm-5-3-flash", messages: [{ role: "user", content: tag }], stream: true });
+          const raw = await r.text();
+          const chunks = raw
+            .split("\n")
+            .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
+            .map((l) => JSON.parse(l.slice(6)) as { choices?: { delta?: { content?: string } }[] });
+          const own = chunks.every((c) => (c.choices?.[0]?.delta?.content ?? "").startsWith(tag) || c.choices?.[0]?.delta?.content === undefined);
+          const joined = chunks.map((c) => c.choices?.[0]?.delta?.content ?? "").join("");
+          return { own, joined, complete: joined === `${tag}-0 ${tag}-1 ${tag}-2 ` };
+        }),
+      );
+      for (const t of texts) {
+        expect(t.own).toBe(true);
+        expect(t.complete).toBe(true);
+      }
     } finally {
       globalThis.fetch = prevFetch;
     }
