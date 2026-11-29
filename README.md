@@ -54,11 +54,11 @@ Remove it with `omp plugin uninstall mistral-vibe-pi` or
 
 | id | context | notes |
 |---|---|---|
-| `mistral-large-4-0` | 1M | reasoning, vision |
-| `mistral-medium-latest` | 256k | reasoning, vision |
-| `zai-glm-5-3` | 1M | reasoning |
-| `zai-glm-5-3-flash` | 1M | reasoning, vision |
-| `deepseek-v4-1-flash-1017` | 1M | reasoning, vision |
+| `mistral-large-4` | 1M | reasoning, vision |
+| `mistral-medium` | 256k | reasoning, vision |
+| `glm-5.3` | 1M | reasoning |
+| `glm-5.3-flash` | 1M | reasoning, vision |
+| `deepseek-v4.1-flash` | 1M | reasoning, vision |
 
 Thinking levels are clamped per model (GLM and DeepSeek get their own maps, Mistral Medium
 rejects `low`, Mistral Large supports `high`), so no `--thinking` value gets a 422.

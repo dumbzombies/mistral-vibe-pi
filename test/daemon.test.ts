@@ -321,7 +321,7 @@ describe("omp plugin daemon lifecycle", () => {
       // The daemon warmed the catalog before any key existed: only the built-in
       // fallback can be known. Caching that for CATALOG_TTL_MS would hide every
       // real model from the first logged-in client for ten minutes.
-      expect(await ids()).toContain("mistral-large-4-0");
+      expect(await ids()).toContain("mistral-large-4");
       writeFileSync(keysFile, JSON.stringify({ keys: ["mstrl_late"] }));
       expect(await ids()).toEqual(["probe-a", "probe-b"]);
       expect(started.baseUrl).toBe(`http://127.0.0.1:${port}/v1`);

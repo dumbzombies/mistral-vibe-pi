@@ -1,6 +1,6 @@
 {
   "name": "mistral-vibe-pi",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Mistral Vibe for omp and pi: Vibe-allowance billing, /login entry, /vibe-usage",
   "type": "module",
   "license": "MIT",

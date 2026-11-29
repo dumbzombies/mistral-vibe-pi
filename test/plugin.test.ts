@@ -151,10 +151,26 @@ describe("mistral-vibe omp plugin (in-process server)", () => {
   test("provider points at the loopback server with the 5 models", () => {
     expect(provider!.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/);
     expect(provider!.api).toBe("openai-completions");
+    // The picker renders model ids, so the registered ids are the friendly
+    // ones; normalizeBody maps them to Mistral wire ids on the way out.
     expect(provider!.models.map((m) => m.id)).toEqual([
-      "zai-glm-5-3", "zai-glm-5-3-flash", "deepseek-v4-1-flash-1017",
-      "mistral-large-4-0", "mistral-medium-latest",
+      "glm-5.3", "glm-5.3-flash", "deepseek-v4.1-flash",
+      "mistral-large-4", "mistral-medium",
     ]);
+  });
+
+  test("friendly ids translate to the wire, and wire ids stay accepted", async () => {
+    const s0 = seen.length;
+    await post({ model: "glm-5.3-flash", messages: [], reasoning_effort: "medium" });
+    expect(seen.at(s0)?.body.model).toBe("zai-glm-5-3-flash");
+    expect(seen.at(s0)?.body.reasoning_effort).toBe("low");
+    const s1 = seen.length;
+    await post({ model: "zai-glm-5-3-flash", messages: [] });
+    expect(seen.at(s1)?.body.model).toBe("zai-glm-5-3-flash");
+    const s2 = seen.length;
+    await post({ model: "deepseek-v4.1-flash", messages: [], reasoning_effort: "xhigh" });
+    expect(seen.at(s2)?.body.model).toBe("deepseek-v4-1-flash-1017");
+    expect(seen.at(s2)?.body.reasoning_effort).toBe("xhigh");
   });
 
   test("non-stream: typed parts flatten, reasoning extracted, effort clamped", async () => {
@@ -1438,11 +1454,11 @@ describe("measured catalog (parity with hermes + opencode)", () => {
   test("/v1/models serves max_output_tokens for the measured models only", async () => {
     const r = await (await fetch(`${base()}/v1/models`)).json();
     const byId = new Map(r.data.map((m: any) => [m.id, m]));
-    expect(byId.get("zai-glm-5-3").max_output_tokens).toBe(131072);
-    expect(byId.get("zai-glm-5-3-flash").max_output_tokens).toBe(131072);
-    expect(byId.get("deepseek-v4-1-flash-1017").max_output_tokens).toBe(128000);
-    expect(byId.get("mistral-large-4-0").max_output_tokens).toBe(262144);
-    expect(byId.get("mistral-medium-latest").max_output_tokens).toBe(262144);
+    expect(byId.get("glm-5.3").max_output_tokens).toBe(131072);
+    expect(byId.get("glm-5.3-flash").max_output_tokens).toBe(131072);
+    expect(byId.get("deepseek-v4.1-flash").max_output_tokens).toBe(128000);
+    expect(byId.get("mistral-large-4").max_output_tokens).toBe(262144);
+    expect(byId.get("mistral-medium").max_output_tokens).toBe(262144);
   });
 
   test("the client UA is the current Vibe version", async () => {

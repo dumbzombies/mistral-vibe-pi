@@ -336,6 +336,34 @@ const NO_LOW: Record<string, string> = {
   ultra: "high",
 };
 
+/**
+ * Friendly ids the agent shows in its picker, mapped to the wire ids Mistral
+ * accepts. The host's model picker renders `model.id` (not `model.name`), and
+ * `zai-glm-5-3-flash` reads as a wire id there — so the id is friendly and this
+ * map translates at the upstream boundary. Wire ids stay accepted as aliases.
+ */
+const WIRE_MODELS: Record<string, string> = {
+  "glm-5.3-flash": "zai-glm-5-3-flash",
+  "glm-5.3": "zai-glm-5-3",
+  "deepseek-v4.1-flash": "deepseek-v4-1-flash-1017",
+  "mistral-large-4": "mistral-large-4-0",
+  "mistral-medium": "mistral-medium-latest",
+};
+
+/** Wire id for any accepted model id (friendly or already wire). */
+function wireModel(model: unknown): string {
+  const id = String(model ?? "");
+  return Object.hasOwn(WIRE_MODELS, id) ? WIRE_MODELS[id] : id;
+}
+
+/** Friendly id for a wire id; models without an alias keep their wire id. */
+function friendlyId(wire: string): string {
+  for (const [friendly, target] of Object.entries(WIRE_MODELS)) {
+    if (target === wire) return friendly;
+  }
+  return wire;
+}
+
 const REASONING_EFFORTS: Record<string, Record<string, string>> = {
   "zai-glm-5-3": GLM_EFFORT,
   "zai-glm-5-3-flash": GLM_EFFORT,
@@ -346,6 +374,7 @@ const REASONING_EFFORTS: Record<string, Record<string, string>> = {
 
 function mapReasoning(effort: unknown, model: unknown): string | undefined {
   if (effort === undefined || effort === null || effort === "") return undefined;
+  model = wireModel(model);
   // Own-property lookups only: a model or effort named "constructor", "__proto__"
   // or "toString" would otherwise resolve to an Object.prototype member and turn
   // reasoning_effort into an inherited value (or `{}`).
@@ -419,6 +448,8 @@ function normalizeBody(body0: Rec): Rec {
     if (mapped === undefined) delete out.reasoning_effort;
     else out.reasoning_effort = mapped;
   }
+  // The picker shows friendly ids; Mistral only knows the wire ids.
+  if (typeof out.model === "string") out.model = wireModel(out.model);
   // Mistral rejects `reasoning_content` on replayed assistant turns
   // (422 extra_forbidden); reasoning is output-only.
   // pi (and OpenAI's newer clients) send `role: "developer"`; Mistral's enum is
@@ -708,11 +739,11 @@ async function upstreamChat(body: Rec, stream: boolean, token?: string): Promise
 // ---------- model catalog ----------
 
 const FALLBACK_MODELS = [
-  { id: "mistral-large-4-0", context: 1048576, reasoning: true, vision: true, tools: true },
-  { id: "mistral-medium-latest", context: 262144, reasoning: true, vision: true, tools: true },
-  { id: "zai-glm-5-3", context: 1048576, reasoning: true, vision: false, tools: true },
-  { id: "zai-glm-5-3-flash", context: 1048576, reasoning: true, vision: true, tools: true },
-  { id: "deepseek-v4-1-flash-1017", context: 1048576, reasoning: true, vision: true, tools: true },
+  { id: "mistral-large-4", context: 1048576, reasoning: true, vision: true, tools: true },
+  { id: "mistral-medium", context: 262144, reasoning: true, vision: true, tools: true },
+  { id: "glm-5.3", context: 1048576, reasoning: true, vision: false, tools: true },
+  { id: "glm-5.3-flash", context: 1048576, reasoning: true, vision: true, tools: true },
+  { id: "deepseek-v4.1-flash", context: 1048576, reasoning: true, vision: true, tools: true },
   { id: "codestral-latest", context: 256000, reasoning: false, vision: false, tools: true },
   { id: "ministral-14b-latest", context: 131072, reasoning: false, vision: false, tools: true },
   { id: "ministral-8b-latest", context: 131072, reasoning: false, vision: false, tools: true },
@@ -747,7 +778,7 @@ function catalogEntry(id: string, meta: { context?: number; caps?: Rec } = {}): 
   const fallback = FALLBACK_MODELS.find((m) => m.id === id);
   const context = meta.context ?? fallback?.context;
   const caps = meta.caps;
-  const output = MEASURED_MAX_TOKENS[id];
+  const output = MEASURED_MAX_TOKENS[wireModel(id)] ?? MEASURED_MAX_TOKENS[id];
   const asBool = (a: unknown, b: unknown, c: unknown, dflt: boolean) =>
     typeof a === "boolean" ? a : typeof b === "boolean" ? b : typeof c === "boolean" ? c : dflt;
   return {
@@ -787,7 +818,7 @@ async function loadCatalog(token?: string): Promise<CatalogModel[]> {
           if (!entry?.id) return null;
           const context =
             typeof entry.max_context_length === "number" ? entry.max_context_length : undefined;
-          return catalogEntry(String(entry.id), { context, caps: rec(entry.capabilities) });
+          return catalogEntry(friendlyId(String(entry.id)), { context, caps: rec(entry.capabilities) });
         })
         .filter((m): m is CatalogModel => m !== null);
       if (mapped.length) {
@@ -1677,7 +1708,8 @@ function numeric(value: unknown): number | undefined {
 /** Money for display; a negative remainder keeps its sign inside the dollar. */
 /** Exposed for tests: the recovery walk is per-model, not a fixed level. */
 export function effortLadder(model: unknown): string[] {
-  const table = Object.hasOwn(REASONING_EFFORTS, String(model)) ? REASONING_EFFORTS[String(model)] : undefined;
+  const wireId = wireModel(model);
+  const table = Object.hasOwn(REASONING_EFFORTS, wireId) ? REASONING_EFFORTS[wireId] : undefined;
   if (!table) return [];
   const wire = new Set(Object.values(table));
   return [...wire].sort((a, b) => (EFFORT_RANK[b] ?? 0) - (EFFORT_RANK[a] ?? 0));
@@ -1758,11 +1790,11 @@ function providerModels(): ProviderModel[] {
   // the others accept anything up to 2M, so these are conservative serving
   // caps, not upstream limits.
   return [
-    { id: "zai-glm-5-3", name: "GLM 5.3 (Vibe)", maxTokens: 131072, vision: false, contextWindow: 1048576, thinking: GLM_EFFORT },
-    { id: "zai-glm-5-3-flash", name: "GLM 5.3 Flash (Vibe)", maxTokens: 131072, vision: true, contextWindow: 1048576, thinking: GLM_EFFORT },
-    { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash (Vibe)", maxTokens: 128000, vision: true, contextWindow: 1048576, thinking: DEEPSEEK_EFFORT },
-    { id: "mistral-large-4-0", name: "Mistral Large 4 (Vibe)", maxTokens: 262144, vision: true, contextWindow: 1048576, thinking: LARGE_EFFORT },
-    { id: "mistral-medium-latest", name: "Mistral Medium (Vibe)", maxTokens: 262144, vision: true, contextWindow: 262144, thinking: NO_LOW },
+    { id: "glm-5.3", name: "GLM 5.3 (Vibe)", maxTokens: 131072, vision: false, contextWindow: 1048576, thinking: GLM_EFFORT },
+    { id: "glm-5.3-flash", name: "GLM 5.3 Flash (Vibe)", maxTokens: 131072, vision: true, contextWindow: 1048576, thinking: GLM_EFFORT },
+    { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash (Vibe)", maxTokens: 128000, vision: true, contextWindow: 1048576, thinking: DEEPSEEK_EFFORT },
+    { id: "mistral-large-4", name: "Mistral Large 4 (Vibe)", maxTokens: 262144, vision: true, contextWindow: 1048576, thinking: LARGE_EFFORT },
+    { id: "mistral-medium", name: "Mistral Medium (Vibe)", maxTokens: 262144, vision: true, contextWindow: 262144, thinking: NO_LOW },
   ].map((m) => ({
     id: m.id,
     name: m.name,
