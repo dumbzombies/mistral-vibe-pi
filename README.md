@@ -1,5 +1,7 @@
 # mistral-vibe-pi
 
+[![CI](https://github.com/dumbzombies/mistral-vibe-pi/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/dumbzombies/mistral-vibe-pi/actions/workflows/ci.yml) [![Docs](https://img.shields.io/badge/docs-dumbzombies.github.io%2Fpi-blue)](https://dumbzombies.github.io/mistral-vibe-pi/) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Mistral Vibe as an [omp](https://github.com/dumbzombies/omp) plugin and a [pi](https://pi.dev) package.
 
 Mistral bills tool use against an API key's $30/month budget. The Vibe client draws on a
@@ -29,6 +31,10 @@ Restart the agent, then:
 /login        pick Mistral Vibe, paste your mstrl_ key
 /model        pick a mistral-vibe/* model
 /vibe-usage   used %, dollars left, reset date, configured keys
+```
+
+```text
+curl -s http://127.0.0.1:8790/api/state   # counters, cached budget, key fingerprints
 ```
 
 `/login` checks the key against the billing endpoint before saving it, so a wrong paste
