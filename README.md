@@ -43,7 +43,7 @@ fails immediately instead of on the first chat.
 Check the install:
 
 ```bash
-omp plugin list    # mistral-vibe-pi@1.0.0
+omp plugin list    # mistral-vibe-pi@1.1.0
 pi list            # git:github.com/dumbzombies/mistral-vibe-pi
 ```
 
