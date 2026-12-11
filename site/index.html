@@ -59,7 +59,7 @@ footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border
   <p class="tagline">Mistral Vibe for omp, pi and pi-bolt — the $300/month Vibe allowance, billed through a plain OpenAI-compatible surface.</p>
   <div class="badges">
     <span class="badge">MIT license</span>
-    <span class="badge">v1.1.0</span>
+    <span class="badge">v1.3.0</span>
     <span class="badge">loopback only · keys never leave the machine</span>
   </div>
 </header>
@@ -95,6 +95,7 @@ footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border
 
 <h2>Quota &amp; state</h2>
 <div class="card">
+<p><code>GET /v1/models</code> is the capability-negotiation channel: one row per model with <code>name</code>, <code>context_length</code>, <code>max_completion_tokens</code>, <code>architecture</code>, <code>capabilities</code>, <code>supported_parameters</code> and string-valued <code>pricing</code>. <code>GET /v1/models/{id}</code> answers for one model, 404s <code>model_not_found</code> otherwise. Wire ids and display names are routable but not listed. <code>max_tokens</code> is clamped to the row's ceiling before the request leaves the process.</p>
 <p><code>GET /api/state</code> on the plugin's port serves counters, a cached budget, key fingerprints and cooldowns — the same JSON that <code>/vibe-usage</code> renders:</p>
 <pre><code>curl -s http://127.0.0.1:8790/api/state | jq '{{.requests, .budget.vibe_budget, .keys}}'</code></pre>
 </div>
@@ -112,9 +113,9 @@ footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border
 <ul class="contracts">
   <li>Identical measured reasoning tables (GLM <code>low|high|max</code>, DeepSeek <code>none|low|high|xhigh|max</code>, Large <code>low|medium|high</code>, Medium <code>none|high</code>; <code>ultra</code> maps to the strongest accepted level; unknown levels floor to the weakest).</li>
   <li>Identical measured output caps: <code>131072/131072/128000/262144/262144</code>.</li>
-  <li>Same <code>/api/state</code> shape: <code>keys.list[]</code> with fingerprint + <code>cooldown_s</code>, <code>requests</code> counters including <code>reasoning_retries</code>, cached <code>budget</code>.</li>
+  <li>Same <code>/api/state</code> shape: <code>keys.list[]</code> with fingerprint + <code>cooldown_s</code> for every configured key (cooling ones included), <code>requests</code> counters including <code>reasoning_retries</code>, cached <code>budget</code>.</li>
   <li>Same retry policy: 429/5xx transparently (bounded), 401/403 parks the key for 10 min, starved/streamed truncation recovered while nothing was shown.</li>
-  <li>Loopback security model: binds <code>127.0.0.1</code> only, browser origins rejected, keys read from <code>~/.mistral-vibe/</code> or env, never logged.</li>
+  <li>Loopback security model: binds <code>127.0.0.1</code> only, browser origins rejected, foreign <code>Host</code> headers refused (DNS rebinding), keys read from <code>~/.mistral-vibe/</code> or env, never logged.</li>
 </ul>
 
 <footer id="footer">

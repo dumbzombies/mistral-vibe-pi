@@ -43,7 +43,7 @@ fails immediately instead of on the first chat.
 Check the install:
 
 ```bash
-omp plugin list    # mistral-vibe-pi@1.1.0
+omp plugin list    # mistral-vibe-pi@1.3.0
 pi list            # git:github.com/dumbzombies/mistral-vibe-pi
 ```
 
@@ -63,12 +63,32 @@ Remove it with `omp plugin uninstall mistral-vibe-pi` or
 Thinking levels are clamped per model (GLM and DeepSeek get their own maps, Mistral Medium
 rejects `low`, Mistral Large supports `high`), so no `--thinking` value gets a 422.
 
+`GET /v1/models` is the capability-negotiation channel, not a stub: every row carries
+`name`, `context_length`, `max_completion_tokens`, `architecture.input_modalities`,
+`capabilities.{tools,vision,reasoning}`, `supported_parameters` and string-valued
+`pricing`. `GET /v1/models/{id}` answers for one model and 404s with `model_not_found`
+otherwise. Wire ids (`mistral-large-4-0`) and display names (`Mistral Large 4 (Vibe)`)
+are routable on the chat endpoints but not listed, so pickers show one row per model.
+
+`max_tokens` (or `max_completion_tokens`) is clamped to the model's ceiling before the
+request leaves the process: a flat 32000 from an agent is served, 999999 becomes 262144 on
+Mistral Large, and a request for 100 stays 100.
+
 ## How it runs
 
 One server per user, shared by every agent on the machine. It binds the first free port from
 8790 and writes `{service, port, pid}` to `~/.mistral-vibe/omp-server.json`. Agents read
 that file and connect; they never probe ports, and a port answering with a different service
 is ignored. `GET /healthz` reports liveness without touching the network.
+
+`/healthz` also reports a `version`, and a daemon is only adopted when it matches the build
+of the code asking. After a plugin upgrade the old daemon is replaced instead of continuing
+to serve the previous model tables and effort clamps.
+
+The HTTP surface answers only to loopback hostnames (`127.0.0.1`, `localhost`, `[::1]`).
+A request whose `Host` names anything else is refused before any route runs, so a
+DNS-rebinding page that resolves its own name to 127.0.0.1 cannot read key fingerprints or
+spend, or POST to burn quota.
 
 Upstream rejections are appended to `~/.mistral-vibe/omp-errors.log` with the status, model,
 effort, and error body, rolling to `.1` at 256 KiB.
@@ -84,7 +104,7 @@ provider reports itself unavailable.
 | `MISTRAL_VIBE_PORT` | `8790` | first port to try |
 | `MISTRAL_VIBE_STATE_DIR` | `~/.mistral-vibe` | server file, error log |
 | `MISTRAL_VIBE_RUNTIME` | `bun`, then `node` | interpreter for the server |
-| `MISTRAL_VIBE_VERSION` | `3.1.4` | version in the Vibe `User-Agent` |
+| `MISTRAL_VIBE_VERSION` | `3.1.5` | version in the Vibe `User-Agent` |
 | `MISTRAL_VIBE_NO_DAEMON` | unset | `1` keeps the server inside the agent process |
 | `MISTRAL_BASE` | `https://api.mistral.ai` | upstream override |
 
@@ -107,8 +127,10 @@ you have credentials for.
 bun test
 ```
 
-75 tests: provider registration, streaming, tool calls, truncation retry, effort clamping,
-key rotation, quota parsing, and daemon start/reuse/port-race behaviour.
+96 tests: provider registration, streaming, tool calls, truncation retry, effort clamping,
+key rotation, quota parsing, daemon start/reuse/port-race behaviour, the `/v1/models`
+capability schema, `max_tokens` clamping, and the fixed regressions in
+`test/bughunt.test.ts`.
 
 ## License
 

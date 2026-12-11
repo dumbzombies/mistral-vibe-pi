@@ -4,6 +4,45 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantics](https://semver.org/) loosely (major.minor).
 
+## [1.3.0] - 2026-12-11
+
+### Added
+- `GET /v1/models` now carries the full negotiation schema per row: `name`,
+  `display_name`, `created`, `context_length`, `max_completion_tokens`,
+  `top_provider`, `architecture.{input_modalities,output_modalities}`,
+  `capabilities.{tools,vision,reasoning,…}`, `supported_parameters` and
+  string-valued `pricing`. A picker or router that read a stub row picked the
+  wrong context limit or dropped tools without an error.
+- `GET /v1/models/{id}` answers for one model; unknown ids are `404` with
+  `code: "model_not_found"`.
+- Display names and wire ids are routable as `model` on the chat endpoints
+  (`"Mistral Large 4 (Vibe)"` → `mistral-large-4-0`), resolved before clamping.
+- `/healthz`, `/health` and `/api/state` report `version`, and a daemon is only
+  adopted when its build matches the caller's.
+
+### Changed
+- `max_tokens`/`max_completion_tokens` are clamped to each model's output
+  ceiling before the request leaves the process; a small value is never raised.
+- `/v1/models` lists one row per model: alias and wire ids are routable but no
+  longer appear as separate rows.
+- `/api/state` `keys.list` and `/vibe-usage` count configured keys, so a key
+  cooling after a 401 stays visible instead of reading as "no key".
+- A non-stream turn now cancels its upstream fetch when the client disconnects,
+  and both shapes share one disconnect controller.
+
+### Fixed
+- A truncated tool call no longer retries after text has already been streamed,
+  which duplicated the preamble.
+- A non-numeric `MV_STREAM_IDLE_MS` ("300s") falls back to the default instead
+  of aborting healthy streams after ~1 ms.
+- The request's own `Authorization` key is preferred over stored keys, so a
+  `/login` key is not skipped because a background read advanced the round-robin.
+- A request whose `Host` names a non-loopback host is refused (DNS rebinding).
+- A host that inherited `MISTRAL_VIBE_DAEMON=1` registers its provider instead
+  of exiting in the daemon branch before `registerProvider`.
+- The truncated-tool-call error message reported `undefined` for the call index
+  and argument length.
+
 ## [1.2.0] - 2026-11-29
 
 ### Changed

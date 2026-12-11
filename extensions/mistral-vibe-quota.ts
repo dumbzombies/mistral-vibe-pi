@@ -35,7 +35,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { appendFileSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // ---------- constants ----------
@@ -51,6 +51,16 @@ function agentAuthFiles(): string[] {
 }
 const PORT = Number(process.env.MISTRAL_VIBE_PORT ?? 8790);
 const SERVICE = "mistral-vibe-omp";
+/**
+ * Identity of the code in this file, reported by `/healthz` and `/api/state`.
+ *
+ * A daemon outlives the host that spawned it, so after an upgrade the state
+ * file still points at a process running the previous tables — old model ids,
+ * old effort clamps. Hosts compare this value and refuse to adopt a daemon
+ * built from different code. Bump it in the same commit as any wire-visible
+ * change.
+ */
+const BUILD = "1.3.0";
 const STATE_DIR = process.env.MISTRAL_VIBE_STATE_DIR ?? join(homedir(), ".mistral-vibe");
 const STATE_FILE = join(STATE_DIR, "omp-server.json");
 /** The port this process actually bound (the daemon may step past a taken one). */
@@ -241,9 +251,20 @@ function keyPool(requestToken?: string): string[] {
   return configuredKeys(requestToken).filter((k) => (cooldown.get(k) ?? 0) < Date.now());
 }
 
+/**
+ * The key to try next, or `undefined` when all are cooling.
+ *
+ * The `Authorization` key outranks every stored key: it is the most specific
+ * credential the caller has, and it is the one `/login` writes. Round-robin
+ * must not displace it, or a chat turn bills `MISTRAL_VIBE_KEY`/keys.json
+ * while the freshly entered key sits unused — measured: a request bearing its
+ * own key was sent upstream with `MISTRAL_VIBE_KEY` instead, because the
+ * `/v1/models` warm-up had already advanced the index.
+ */
 function nextKey(requestToken?: string): string | undefined {
   const pool = keyPool(requestToken);
   if (!pool.length) return undefined;
+  if (requestToken && pool.includes(requestToken)) return requestToken;
   return pool[rrIndex++ % pool.length];
 }
 
@@ -439,6 +460,22 @@ function normalizeBody(body0: Rec): Rec {
     out.max_tokens ??= out.max_completion_tokens;
     delete out.max_completion_tokens;
   }
+  // Resolve the model first, so a display name or wire alias clamps against the
+  // right ceiling and maps to the right wire id. The picker shows friendly ids
+  // and some clients copy `name`; Mistral only knows the wire ids.
+  if (typeof out.model === "string") {
+    const row = routing?.get(out.model.toLowerCase()) ?? routing?.get(wireModel(out.model).toLowerCase());
+    out.model = wireModel(row?.id ?? out.model);
+  }
+  // Clamp the output budget to the model's declared ceiling, before anything
+  // else touches it: an over-ask is a hard upstream 400 mid-conversation, and
+  // agents routinely send a flat 32000 regardless of model. Never clamp upward
+  // — a request for 100 stays 100. Applied here so the streaming and
+  // non-streaming paths share one rule; the count the client sent is not
+  // recoverable afterwards, so this must happen before the fetch.
+  const declared = outputLimit(out.model);
+  const requested = typeof out.max_tokens === "number" && Number.isFinite(out.max_tokens) ? out.max_tokens : undefined;
+  out.max_tokens = Math.min(requested ?? declared, declared);
   // Mistral rejects greedy sampling unless top_p is exactly 1
   // (400 invalid_request_greedy_sampling). Clients that set temperature 0 and
   // leave top_p at their default would otherwise fail every request.
@@ -448,8 +485,6 @@ function normalizeBody(body0: Rec): Rec {
     if (mapped === undefined) delete out.reasoning_effort;
     else out.reasoning_effort = mapped;
   }
-  // The picker shows friendly ids; Mistral only knows the wire ids.
-  if (typeof out.model === "string") out.model = wireModel(out.model);
   // Mistral rejects `reasoning_content` on replayed assistant turns
   // (422 extra_forbidden); reasoning is output-only.
   // pi (and OpenAI's newer clients) send `role: "developer"`; Mistral's enum is
@@ -557,7 +592,23 @@ function sseJson(value: unknown): string {
 
 // Buffered SSE reader: upstream chunks may split a `data:` line anywhere.
 /** No `data:` line for this long means the upstream has stalled, not thought. */
-const STREAM_IDLE_MS = Number(process.env.MV_STREAM_IDLE_MS ?? 300_000);
+const DEFAULT_STREAM_IDLE_MS = 300_000;
+
+/**
+ * Parse a millisecond budget, rejecting anything `Number()` would turn into NaN.
+ *
+ * `setTimeout(fn, NaN)` fires on the next tick, so a human-style value
+ * ("300s", "5m") used to abort every healthy stream after ~1 ms with a bogus
+ * "idle" error. An unparseable or non-positive value now falls back to the
+ * default rather than disabling the stream.
+ */
+function millis(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+const STREAM_IDLE_MS = millis(process.env.MV_STREAM_IDLE_MS, DEFAULT_STREAM_IDLE_MS);
 
 /**
  * Resolve the read, or cancel it and throw once `ms` elapses with no bytes, or
@@ -677,7 +728,12 @@ type UpstreamResult =
 /** Status of the most recent auth rejection, so the error can be accurate. */
 let lastAuthStatus: number | undefined;
 
-async function upstreamChat(body: Rec, stream: boolean, token?: string): Promise<UpstreamResult> {
+async function upstreamChat(
+  body: Rec,
+  stream: boolean,
+  token?: string,
+  disconnect?: AbortSignal,
+): Promise<UpstreamResult> {
   // Nothing to authenticate with at all. Reporting this as `auth-failed` below
   // told the user to re-run /login and blamed a key that does not exist, while
   // the actual fix (supply one) was hidden in an unreachable branch.
@@ -699,9 +755,16 @@ async function upstreamChat(body: Rec, stream: boolean, token?: string): Promise
         method: "POST",
         headers: upstreamHeaders(stream, key),
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(stream ? 60 * 60 * 1000 : 120_000),
+        // The client's disconnect races the timeout: an abandoned request must
+        // stop billing at upstream, not merely stop being interesting here.
+        signal: disconnect
+          ? AbortSignal.any([disconnect, AbortSignal.timeout(stream ? 60 * 60 * 1000 : 120_000)])
+          : AbortSignal.timeout(stream ? 60 * 60 * 1000 : 120_000),
       });
     } catch (err) {
+      // A client that hung up is not a transport failure of the key, and it
+      // must not be retried against another key: the audience is gone.
+      if (disconnect?.aborted) return { kind: "network", error: "client disconnected" };
       // DNS, refused connection, TLS, timeout: the key was never rejected, so
       // it must not be cooled down, and the caller must not be told to /login.
       networkError = err instanceof Error ? err.message : String(err);
@@ -750,14 +813,37 @@ const FALLBACK_MODELS = [
   { id: "ministral-3b-latest", context: 131072, reasoning: false, vision: false, tools: true },
 ];
 
+/**
+ * One listed model. Every field a consumer negotiates on is present: model
+ * pickers read `name`/`context_length`/`max_completion_tokens`, routers read
+ * `capabilities`, and parameter lists decide what the client may send.
+ */
 type CatalogModel = {
   id: string;
   object: "model";
+  created: number;
   owned_by: string;
-  context_length?: number;
-  max_context_length?: number;
-  max_output_tokens?: number;
-  capabilities: { reasoning: boolean; function_calling: boolean; vision: boolean };
+  name: string;
+  display_name: string;
+  root: string;
+  parent: null;
+  context_length: number;
+  max_context_length: number;
+  max_completion_tokens: number;
+  /** Legacy alias kept for existing consumers; mirrors max_completion_tokens. */
+  max_output_tokens: number;
+  top_provider: { context_length: number; max_completion_tokens: number; is_moderated: boolean };
+  architecture: { input_modalities: string[]; output_modalities: string[]; tokenizer: string | null; instruct_type: null };
+  capabilities: {
+    tools: boolean;
+    vision: boolean;
+    reasoning: boolean;
+    streaming: boolean;
+    json_mode: boolean;
+    function_calling: boolean;
+  };
+  supported_parameters: string[];
+  pricing: { prompt: string; completion: string; request: string; image: string };
 };
 
 let catalog: { models: CatalogModel[]; at: number } | null = null;
@@ -774,29 +860,147 @@ const MEASURED_MAX_TOKENS: Record<string, number> = {
   "mistral-medium-latest": 262144,
 };
 
-function catalogEntry(id: string, meta: { context?: number; caps?: Rec } = {}): CatalogModel {
+/**
+ * Output budget for a model whose ceiling was never measured.
+ *
+ * Clamping to the real ceiling protects the turn; inventing a 2M ceiling for an
+ * unknown id would forward an over-ask that upstream answers with a 400
+ * mid-conversation. 8192 is the safe signalling value, not a serving limit.
+ */
+const DEFAULT_MAX_TOKENS = 8192;
+
+/**
+ * Stable release stamp for every row: 2026-01-01. A picker sorts on it, and
+ * `Date.now()` would make the catalog document churn on every refresh.
+ */
+const MODEL_EPOCH = 1_767_225_600;
+
+/** Output ceiling used for clamping and for `max_completion_tokens`. */
+function outputLimit(model: unknown): number {
+  const key = String(model ?? "");
+  return MEASURED_MAX_TOKENS[wireModel(key)] ?? MEASURED_MAX_TOKENS[key] ?? DEFAULT_MAX_TOKENS;
+}
+
+/**
+ * Human labels for the models served here. A picker renders `name`, so an id
+ * with no entry shows as "glm-5.3" — readable, but not what a user picks from.
+ * These are also routable as `model` values, because some clients copy the
+ * display name instead of the id.
+ */
+const MODEL_NAMES: Record<string, string> = {
+  "glm-5.3": "GLM 5.3 (Vibe)",
+  "glm-5.3-flash": "GLM 5.3 Flash (Vibe)",
+  "deepseek-v4.1-flash": "DeepSeek V4.1 Flash (Vibe)",
+  "mistral-large-4": "Mistral Large 4 (Vibe)",
+  "mistral-medium": "Mistral Medium (Vibe)",
+};
+
+/**
+ * Group key for deduplication: two ids that name the same weights share it.
+ * Lowercased, provider prefix, `-latest` and a trailing date stripped, `.`/`_`
+ * folded to `-`.
+ */
+function canonicalModelId(id: string): string {
+  return id
+    .trim()
+    .toLowerCase()
+    .replace(/^[^/]+\//, "")
+    .replace(/-latest$/, "")
+    .replace(/-\d{8}$/, "")
+    .replace(/[._]/g, "-");
+}
+
+/** Parameter list derived from verified capabilities, sorted for stable ETags. */
+function parameterList(caps: CatalogModel["capabilities"]): string[] {
+  const base = ["max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "tools", "tool_choice"];
+  if (caps.reasoning) base.push("reasoning", "reasoning_effort");
+  if (caps.vision) base.push("image_url");
+  if (caps.json_mode) base.push("response_format");
+  return base.sort();
+}
+
+function catalogEntry(
+  id: string,
+  meta: { context?: number; output?: number; caps?: Rec; name?: string } = {},
+): CatalogModel {
   const fallback = FALLBACK_MODELS.find((m) => m.id === id);
-  const context = meta.context ?? fallback?.context;
+  const context = meta.context ?? fallback?.context ?? 32768;
   const caps = meta.caps;
-  const output = MEASURED_MAX_TOKENS[wireModel(id)] ?? MEASURED_MAX_TOKENS[id];
-  const asBool = (a: unknown, b: unknown, c: unknown, dflt: boolean) =>
-    typeof a === "boolean" ? a : typeof b === "boolean" ? b : typeof c === "boolean" ? c : dflt;
+  const output = meta.output ?? MEASURED_MAX_TOKENS[wireModel(id)] ?? MEASURED_MAX_TOKENS[id] ?? DEFAULT_MAX_TOKENS;
+  const asBool = (a: unknown, b: unknown, dflt: boolean) =>
+    typeof a === "boolean" ? a : typeof b === "boolean" ? b : dflt;
+  // Upstream names the field `function_calling`; expose both spellings so
+  // consumers written against either shape keep working.
+  const tools = asBool(caps?.function_calling, caps?.tools ?? fallback?.tools, true);
+  const vision = asBool(caps?.vision, fallback?.vision, false);
+  const reasoning = asBool(caps?.reasoning, fallback?.reasoning, false);
+  const name = meta.name ?? MODEL_NAMES[id] ?? id;
+  const capabilities = {
+    tools,
+    vision,
+    reasoning,
+    streaming: true,
+    json_mode: true,
+    function_calling: tools,
+  };
   return {
     id,
     object: "model",
+    created: MODEL_EPOCH,
     owned_by: "mistral",
-    ...(context ? { context_length: context, max_context_length: context } : {}),
-    ...(output ? { max_output_tokens: output } : {}),
-    capabilities: {
-      reasoning: asBool(caps?.reasoning, fallback?.reasoning, undefined, false),
-      function_calling: asBool(caps?.function_calling, fallback?.tools, undefined, false),
-      vision: asBool(caps?.vision, fallback?.vision, undefined, false),
+    name,
+    display_name: name,
+    root: id,
+    parent: null,
+    context_length: context,
+    max_context_length: context,
+    max_completion_tokens: output,
+    max_output_tokens: output,
+    top_provider: { context_length: context, max_completion_tokens: output, is_moderated: false },
+    architecture: {
+      input_modalities: vision ? ["text", "image"] : ["text"],
+      output_modalities: ["text"],
+      tokenizer: null,
+      instruct_type: null,
     },
+    capabilities,
+    supported_parameters: parameterList(capabilities),
+    pricing: { prompt: "0", completion: "0", request: "0", image: "0" },
   };
 }
 
+/**
+ * Catalog keyed by every id that may be sent as `model`: the listed id, its
+ * wire id, and its display name. Aliases resolve here; only listed ids are
+ * returned by `/v1/models`.
+ */
+let routing: Map<string, CatalogModel> | null = null;
+
+/**
+ * Resolvable id → row: the listed id, its wire id, and its display name.
+ * Aliases resolve here; only listed ids are returned by `/v1/models`.
+ */
+function buildRouting(models: CatalogModel[]): Map<string, CatalogModel> {
+  const map = new Map<string, CatalogModel>();
+  for (const row of models) {
+    map.set(row.id.toLowerCase(), row);
+    map.set(wireModel(row.id).toLowerCase(), row);
+    map.set(row.name.toLowerCase(), row);
+  }
+  return map;
+}
+
+/** Resolve any accepted `model` value to its listed row. */
+function resolveModel(model: unknown): CatalogModel | undefined {
+  const key = String(model ?? "").toLowerCase();
+  return routing?.get(key) ?? routing?.get(wireModel(key).toLowerCase());
+}
+
 async function loadCatalog(token?: string): Promise<CatalogModel[]> {
-  if (catalog && Date.now() - catalog.at < CATALOG_TTL_MS) return catalog.models;
+  if (catalog && Date.now() - catalog.at < CATALOG_TTL_MS) {
+    routing ??= buildRouting(catalog.models);
+    return catalog.models;
+  }
   let models: CatalogModel[] | null = null;
   const key = nextKey(token);
   // /v1/models carries max_context_length and capabilities; model-catalog only
@@ -811,16 +1015,28 @@ async function loadCatalog(token?: string): Promise<CatalogModel[]> {
       if (!res.ok) continue;
       const data = await res.json();
       const arr: unknown[] = Array.isArray(data) ? data : ((rec(data)?.data ?? rec(data)?.models ?? []) as unknown[]);
-      const mapped = arr
-        .map((m) => {
-          if (typeof m === "string") return catalogEntry(m);
-          const entry = rec(m);
-          if (!entry?.id) return null;
-          const context =
-            typeof entry.max_context_length === "number" ? entry.max_context_length : undefined;
-          return catalogEntry(friendlyId(String(entry.id)), { context, caps: rec(entry.capabilities) });
-        })
-        .filter((m): m is CatalogModel => m !== null);
+      // One row per model: upstream may list snapshot and alias ids for the
+      // same weights, and a picker that shows three entries for one model gets
+      // the context limit wrong on two of them.
+      const deduped = new Map<string, CatalogModel>();
+      for (const m of arr) {
+        const entry = rec(m);
+        const rawId = typeof m === "string" ? m : typeof entry?.id === "string" ? entry.id : undefined;
+        if (!rawId) continue;
+        const id = friendlyId(rawId);
+        const context = typeof entry?.max_context_length === "number" ? entry.max_context_length : undefined;
+        const output =
+          typeof entry?.max_output_tokens === "number"
+            ? entry.max_output_tokens
+            : typeof entry?.max_completion_tokens === "number"
+              ? entry.max_completion_tokens
+              : undefined;
+        const name = typeof entry?.name === "string" && entry.name ? entry.name : undefined;
+        const row = catalogEntry(id, { context, output, caps: rec(entry?.capabilities), name });
+        const canon = canonicalModelId(row.id);
+        if (!deduped.has(canon)) deduped.set(canon, row);
+      }
+      const mapped = [...deduped.values()];
       if (mapped.length) {
         models = mapped;
         break;
@@ -832,9 +1048,11 @@ async function loadCatalog(token?: string): Promise<CatalogModel[]> {
   // A keyless load must not be cached: the daemon warms the catalog at bind
   // time, often before /login, and a 10-minute cache of FALLBACK_MODELS would
   // then hide every real model (63 upstream) for the first logged-in client.
-  if (!models?.length) return FALLBACK_MODELS.map((m) => catalogEntry(m.id, { context: m.context }));
-  catalog = { models, at: Date.now() };
-  return models;
+  const resolved = models?.length ? models : FALLBACK_MODELS.map((m) => catalogEntry(m.id, { context: m.context }));
+  routing = buildRouting(resolved);
+  if (!models?.length) return resolved;
+  catalog = { models: resolved, at: Date.now() };
+  return resolved;
 }
 
 // ---------- budget (/api/state) ----------
@@ -878,6 +1096,13 @@ const ALLOWED_ORIGINS = new Set([
   "http://127.0.0.1:8788",
   "http://localhost:8788",
 ]);
+
+/**
+ * Hostnames this loopback server answers to. A request naming anything else is
+ * a rebinding attempt, not a local client: the socket is bound to 127.0.0.1, so
+ * only the Host header can claim a third-party name.
+ */
+const LOOPBACK_HOSTS: Record<string, true> = { "127.0.0.1": true, localhost: true, "[::1]": true, "::1": true };
 
 function bearer(req: IncomingMessage): string | undefined {
   const header = req.headers.authorization ?? "";
@@ -960,7 +1185,16 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
   const stream = body.stream === true;
   stats.total++;
 
-  const result = await upstreamChat(body, stream, token);
+  // A client that hangs up mid-turn must stop billing upstream. This one
+  // controller covers both shapes: `upstreamChat` races it against the request
+  // timeout, and the stream path hands it to the SSE reader. The non-stream
+  // path used to carry no signal at all, so an abandoned request kept running
+  // upstream (measured: still open 8 s after the abort).
+  const disconnect = new AbortController();
+  res.once("close", () => disconnect.abort());
+
+  const result = await upstreamChat(body, stream, token, disconnect.signal);
+  if (disconnect.signal.aborted) return;
   if (result.kind === "no-key") {
     stats.errors++;
     return sendError(res, 401, "no Vibe key: run /login, set MISTRAL_VIBE_KEY, or write ~/.mistral-vibe/keys.json");
@@ -1136,9 +1370,9 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
   });
   // When the client disconnects mid-stream, stop pulling from upstream: the
   // tokens are already paid for, but nothing should keep reading a dead socket.
-  const abort = new AbortController();
-  const onClose = () => abort.abort();
-  res.on("close", onClose);
+  // `disconnect` is the same controller the fetch above raced, so there is one
+  // notion of "the audience is gone" for both shapes.
+  const abort = disconnect;
 
   /**
    * Stream one upstream attempt, holding back only the finish chunk.
@@ -1229,17 +1463,22 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
       if (abort.signal.aborted) void body.cancel().catch(() => undefined);
     }
 
-    // Retryable means "the client has been shown no text yet": either the whole
-    // budget went to reasoning, a truncated tool call was held back, or the
-    // connection died before any output arrived. Tool-call deltas are buffered
-    // above, so a truncated call discards nothing the client saw; retrying after
-    // *text* was written would duplicate it, hence the payload check.
+    // Retryable means "the client has been shown no text yet": the whole budget
+    // went to reasoning, the connection died before any output, or a truncated
+    // tool call was held back — and, for that last case, only when nothing else
+    // was streamed. Holding the tool deltas does not make the attempt
+    // invisible: a preamble written before the call is already on the wire, so
+    // retrying replays it (measured: "Let me write that file." twice, then
+    // `finish_reason: "stop"`). Text pins the attempt; buffered calls do not.
     const starved = !failure && cutOff && payload === 0;
     // A client that hung up is not a failed turn: retrying would bill a second
     // full prompt to an audience that is gone (measured: 2 upstream requests
     // after one abort).
     const broken = !failure ? brokenToolCall(toolArgs) : undefined;
-    const retryable = !abort.signal.aborted && (starved || broken !== undefined || (failure !== undefined && payload === 0));
+    const retryable =
+      !abort.signal.aborted &&
+      payload === 0 &&
+      (starved || broken !== undefined || failure !== undefined);
     if (retryable) return { starved, failure, body, retryable, truncatedCall: broken };
     // A tool call cut off mid-value is unusable: GLM reports it with
     // `finish_reason: "tool_calls"` (not "length"), so the budget check cannot
@@ -1248,10 +1487,9 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
     // makes the agent parse-fail or write a truncated file, so drop the call
     // and its finish and say what happened.
     if (broken) {
-      const [index, args] = broken;
       held.length = 0; // never forward the call *or* its finish; both are unusable
       failure =
-        `tool call ${index} was cut off by max_tokens after ${args.length} characters of arguments` +
+        `tool call ${broken.index} was cut off by max_tokens after ${broken.args.length} characters of arguments` +
         "; ask for a smaller edit or raise max_tokens";
     }
     // Keep the finish chunk for last, after any error framing.
@@ -1282,7 +1520,6 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
     outcome = retried;
     if (!outcome.retryable) break;
   }
-  res.off("close", onClose);
 
   if (!abort.signal.aborted) {
     // Still empty after every retry: the model wrote no answer at all, so say so
@@ -1341,6 +1578,16 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
       const token = bearer(req);
       const path = (req.url ?? "/").split("?")[0];
       try {
+        // A DNS-rebinding page resolves attacker.example to 127.0.0.1 and sends
+        // a same-origin GET, so no Origin header appears and the Origin check
+        // below never runs; it could then read key fingerprints and spend from
+        // /api/state, or POST to spend the quota. Any client that legitimately
+        // reaches this loopback port names it as 127.0.0.1, localhost or [::1].
+        const host = (req.headers.host ?? "").toLowerCase();
+        const hostname = host.startsWith("[") ? host.slice(0, host.indexOf("]") + 1) : host.split(":")[0];
+        if (hostname && !Object.hasOwn(LOOPBACK_HOSTS, hostname)) {
+          return sendError(res, 403, `requests for host "${hostname}" are not allowed; this server is for local agent use`);
+        }
         // Any web page can POST to loopback with a CORS-"simple" content type
         // (no preflight), which would spend the user's quota and, for /api/state,
         // read their spend. Native clients (omp, curl, SDKs) send no Origin, so
@@ -1369,6 +1616,7 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
           return sendJson(res, 200, {
             ok: true,
             service: SERVICE,
+            version: BUILD,
             port: listeningPort,
             pid: process.pid,
             startedAt: stats.startedAt,
@@ -1383,6 +1631,7 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
           return sendJson(res, 200, {
             ok: true,
             service: SERVICE,
+            version: BUILD,
             mode: serverMode(),
             port: listeningPort,
             user_agent: userAgent(),
@@ -1391,17 +1640,44 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
         if (path === "/v1/models") {
           return sendJson(res, 200, { object: "list", data: await loadCatalog(token) });
         }
+        // Single-model lookup. Consumers that pin one id call this instead of
+        // filtering the list; an unknown id is a 404 with `model_not_found`,
+        // never an empty 200. Aliases resolve, but only listed ids answer: a
+        // wire id is routable for chat, not a catalog row.
+        if (path.startsWith("/v1/models/")) {
+          const models = await loadCatalog(token);
+          const wanted = decodeURIComponent(path.slice("/v1/models/".length));
+          const row = resolveModel(wanted);
+          if (row && models.some((m) => m.id === row.id)) return sendJson(res, 200, row);
+          res.writeHead(404, { "Content-Type": "application/json" });
+          return res.end(
+            JSON.stringify({
+              error: {
+                message: `model "${wanted}" does not exist or is not available`,
+                type: "invalid_request_error",
+                code: "model_not_found",
+                param: "model",
+              },
+            }),
+          );
+        }
         if (path === "/api/state") {
           return sendJson(res, 200, {
             ok: true,
+            version: BUILD,
             mode: serverMode(),
             user_agent: userAgent(),
             uptime_s: Math.round((Date.now() - stats.startedAt) / 1000),
             // Same shape the opencode plugin serves and bin/vibe-quota.sh reads:
             // fingerprints only, the raw keys are bearer secrets and this
             // endpoint is reachable from any local process.
+            //
+            // Built from every configured key, not from the servable pool: a
+            // key cooling after a 401 is exactly what the user needs to see,
+            // and hiding it made `/vibe-usage` claim "no key" while
+            // MISTRAL_VIBE_KEY was set.
             keys: {
-              list: keyPool(token).map((k) => ({
+              list: configuredKeys(token).map((k) => ({
                 key: fingerprint(k),
                 // Seconds still cooling after an auth rejection; 0 means usable.
                 cooldown_s: Math.max(0, Math.ceil(((cooldown.get(k) ?? 0) - Date.now()) / 1000)),
@@ -1493,7 +1769,7 @@ function logUpstreamError(status: number, model: string, effort: unknown, detail
   }
 }
 
-type Handshake = { ok?: boolean; service?: string; pid?: number; startedAt?: number; port?: number };
+type Handshake = { ok?: boolean; service?: string; version?: string; pid?: number; startedAt?: number; port?: number };
 
 /** GET /healthz from a specific port; undefined when nothing answers. */
 async function healthz(port: number, timeoutMs = 1500): Promise<Handshake | undefined> {
@@ -1625,21 +1901,45 @@ function spawnDaemon(): void {
   child.unref();
 }
 
+type DaemonMatch =
+  | { kind: "ours"; server: RunningServer; pid: number; startedAt: number }
+  | { kind: "foreign"; service: string }
+  | { kind: "stale"; found: string }
+  | { kind: "silent" };
+
+/**
+ * Interpret a `/healthz` answer.
+ *
+ * `ours` requires the current build: a daemon started before an upgrade keeps
+ * the old model tables and effort clamps, and silently adopting it means the
+ * new code never runs until that process exits. A `stale` daemon is replaced,
+ * not shared.
+ */
+function classify(ready: Handshake | undefined, port: number): DaemonMatch {
+  if (!ready) return { kind: "silent" };
+  if (ready.service !== SERVICE) return { kind: "foreign", service: ready.service ?? "unknown" };
+  if (ready.version !== BUILD) return { kind: "stale", found: ready.version ?? "unknown" };
+  return {
+    kind: "ours",
+    server: { url: `http://127.0.0.1:${port}/v1`, port, close: async () => undefined },
+    pid: ready.pid ?? 0,
+    startedAt: ready.startedAt ?? 0,
+  };
+}
+
 async function waitForHandshake(): Promise<RunningServer> {
   const deadline = Date.now() + START_TIMEOUT_MS;
   while (Date.now() < deadline) {
     const state = readState();
     if (state && state.service === SERVICE) {
-      const ready = await healthz(state.port, 800);
-      if (ready?.service === SERVICE) {
-        return {
-          url: `http://127.0.0.1:${state.port}/v1`,
-          port: state.port,
-          close: async () => undefined, // the daemon outlives this host on purpose
-        };
-      }
+      const match = classify(await healthz(state.port, 800), state.port);
+      // The daemon that answered may itself be an old build: keep waiting for
+      // the one this process spawned rather than adopting a stale one.
+      if (match.kind === "ours") return match.server;
     }
-    await new Promise((r) => setTimeout(r, 120));
+    const tick = Promise.withResolvers<void>();
+    setTimeout(tick.resolve, 120);
+    await tick.promise;
   }
   const log = join(STATE_DIR, "omp-server.log");
   let tail = "";
@@ -1654,19 +1954,34 @@ async function waitForHandshake(): Promise<RunningServer> {
   );
 }
 
-/** Reuse the live daemon, or start one. Never probes upward. */
+/**
+ * Reuse the live daemon, or start one. Never probes upward.
+ *
+ * A daemon of a different build is replaced: its state file is dropped so this
+ * spawn binds the recorded port instead of stepping to the next one, and the
+ * old process is asked to exit. Sending SIGTERM is safe — only a daemon of
+ * ours is signalled, and its handler is what removes the state file.
+ */
 async function ensureDaemon(): Promise<RunningServer> {
   const state = readState();
   if (state) {
-    const ready = await healthz(state.port);
-    if (ready?.service === SERVICE) {
-      return { url: `http://127.0.0.1:${state.port}/v1`, port: state.port, close: async () => undefined };
-    }
-    if (ready && ready.service !== SERVICE) {
+    const match = classify(await healthz(state.port), state.port);
+    if (match.kind === "ours") return match.server;
+    if (match.kind === "foreign") {
       throw new Error(
-        `mistral-vibe: 127.0.0.1:${state.port} answers as service "${ready.service ?? "unknown"}", not "${SERVICE}"; ` +
+        `mistral-vibe: 127.0.0.1:${state.port} answers as service "${match.service}", not "${SERVICE}"; ` +
           `refusing to adopt it (stale ${STATE_FILE}?)`,
       );
+    }
+    if (match.kind === "stale") {
+      // Upgrade path: retarget the daemon. The old process may still be
+      // draining; killing it is the only way to free the port for this build.
+      try {
+        if (state.pid > 0) process.kill(state.pid, "SIGTERM");
+      } catch {
+        // Already gone; the state file is the only stale thing left.
+      }
+      rmSync(STATE_FILE, { force: true });
     }
   }
   if (!takeLock()) return waitForHandshake();
@@ -1745,13 +2060,17 @@ export function readBudgetValue(value: unknown): Budget | undefined {
 async function quotaText(): Promise<string> {
   const data = rec(await loadBudget());
   const budget = readBudgetValue(data);
+  const configured = configuredKeys().length;
+  // Counted from configured keys, never from the servable pool: a key cooling
+  // after a 401 is still configured, and reporting "no key: run /login" while
+  // MISTRAL_VIBE_KEY is set sends the user to re-enter a key they already have.
+  const keyLine = configured
+    ? `keys ${configured} configured`
+    : "no key: run /login, set MISTRAL_VIBE_KEY, or write ~/.mistral-vibe/keys.json";
   if (!budget) {
-    return [
-      "Mistral Vibe quota",
-      keyPool().length
-        ? "budget unavailable: Mistral did not return a usable response"
-        : "no key: run /login, set MISTRAL_VIBE_KEY, or write ~/.mistral-vibe/keys.json",
-    ].join("\n");
+    // Two independent facts: whether the budget could be read, and whether a key
+    // exists at all. Printing only the first hid a configured-but-cooling key.
+    return ["Mistral Vibe quota", "budget unavailable: Mistral did not return a usable response", keyLine].join("\n");
   }
   const spent = budget.total * (budget.used_pct / 100);
   const lines = [
@@ -1759,7 +2078,7 @@ async function quotaText(): Promise<string> {
     `used ${budget.used_pct.toFixed(2)}% of $${Math.floor(budget.total)} ${budget.currency} (approx ${money(spent)})`,
     `left ${(100 - budget.used_pct).toFixed(2)}% (approx ${money(budget.total - spent)})`,
     `resets ${budget.reset}`,
-    `keys ${keyPool().length} configured`,
+    keyLine,
     `form ${providerForm}`,
     ...(stats.tokensIn
       ? [
@@ -1905,6 +2224,26 @@ function isBareRuntime(): boolean {
   return base === "bun" || base === "bun.exe" || base === "node" || base === "node.exe";
 }
 
+/**
+ * Was this file the process entry point (`bun <this file>`), rather than a
+ * module some host imported?
+ *
+ * The daemon branch below calls `process.exit()`, so it must only run in a
+ * process whose whole purpose is serving. A host that happens to carry
+ * `MISTRAL_VIBE_DAEMON=1` from its parent is a bare runtime *and* an importer:
+ * judging by the binary alone let it take the branch, hit EADDRINUSE, and exit
+ * before `registerProvider` — the host then loaded no provider at all.
+ */
+function isEntryPoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return resolve(entry) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
 if (process.env.MISTRAL_VIBE_DAEMON === "1" && process.env.MISTRAL_VIBE_NO_DAEMON !== "1" && !isBareRuntime()) {
   console.error(
     "[mistral-vibe] MISTRAL_VIBE_DAEMON is set but this process is an agent host, not a JS runtime; " +
@@ -1913,7 +2252,11 @@ if (process.env.MISTRAL_VIBE_DAEMON === "1" && process.env.MISTRAL_VIBE_NO_DAEMO
   process.exit(1);
 }
 
-if (process.env.MISTRAL_VIBE_DAEMON === "1" && process.env.MISTRAL_VIBE_NO_DAEMON !== "1") {
+if (
+  process.env.MISTRAL_VIBE_DAEMON === "1" &&
+  process.env.MISTRAL_VIBE_NO_DAEMON !== "1" &&
+  isEntryPoint()
+) {
   // Only the daemon chooses a port. It prefers the recorded/configured one and,
   // if something else owns it, takes the first free port in the range and
   // publishes that in the state file. Clients never probe: they read the file,
@@ -1925,8 +2268,13 @@ if (process.env.MISTRAL_VIBE_DAEMON === "1" && process.env.MISTRAL_VIBE_NO_DAEMO
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
       const owner = await healthz(candidate, 800);
-      if (owner?.service === SERVICE) {
-        // An earlier daemon already serves this port (and rewrote state).
+      // A same-service listener is only worth adopting if it runs this build:
+      // adopting a pre-upgrade daemon would leave the new code unserved, which
+      // is exactly the upgrade trap this build id exists to close.
+      if (owner?.service === SERVICE && owner.version === BUILD) {
+        // An earlier daemon already serves this port (and rewrote state). Leave
+        // its record alone when it is already correct, so a client that reuses
+        // it sees the same pid and start time.
         writeState({ service: SERVICE, port: candidate, pid: owner.pid ?? 0, startedAt: owner.startedAt ?? Date.now() });
         process.exit(0);
       }

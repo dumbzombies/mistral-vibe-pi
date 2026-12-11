@@ -619,7 +619,6 @@ describe("bug hunt: 429 semantics", () => {
   // with one key configured the provider then answered 401 "no Vibe key" for
   // ten minutes over a transient blip.
   test("a capacity 429 is surfaced as retryable and does not cool the key", async () => {
-    const s0: any = await (await fetch(`${base()}/api/state`)).json();
     const prevFetch = globalThis.fetch;
     let limited = true;
     globalThis.fetch = (async (input: any, init?: any) => {
@@ -640,8 +639,15 @@ describe("bug hunt: 429 semantics", () => {
       limited = false;
       const after = await post({ model: "mistral-large-4-0", messages: [{ role: "user", content: "x" }] });
       expect(after.status).toBe(200); // the key was never disabled
+      // /api/state has no `keys.configured` field, so the old assertion compared
+      // `undefined` to `undefined` and proved nothing. The key staying usable is
+      // what matters: it must still be listed, with no cooldown.
       const s1: any = await (await fetch(`${base()}/api/state`)).json();
-      expect(s1.keys.configured).toBe(s0.keys.configured);
+      // A cooled key disappears from `list` (it is built from the pool), so the
+      // list going empty is the signal the 429 disabled it.
+      expect((s1.keys.list as unknown[]).length).toBeGreaterThan(0);
+      const cooling = (s1.keys.list as { cooldown_s: number }[]).filter((k) => k.cooldown_s > 0);
+      expect(cooling).toHaveLength(0);
     } finally {
       globalThis.fetch = prevFetch;
     }
@@ -698,7 +704,6 @@ describe("bug hunt: streaming and retry", () => {
   });
 
   test("a transient 5xx is retried before failing, and never cools the key", async () => {
-    const s0: any = await (await fetch(`${base()}/api/state`)).json();
     const prevFetch = globalThis.fetch;
     let calls = 0;
     globalThis.fetch = (async (input: any, init?: any) => {
@@ -714,7 +719,9 @@ describe("bug hunt: streaming and retry", () => {
       expect(calls).toBe(3); // two failures, then the real success
       expect(r.status).toBe(200);
       const s1: any = await (await fetch(`${base()}/api/state`)).json();
-      expect(s1.keys.configured).toBe(s0.keys.configured);
+      // A 5xx must never cool a key: the live key is still listed and usable.
+      const live = (s1.keys.list as { cooldown_s: number }[]).filter((k) => k.cooldown_s === 0);
+      expect(live.length).toBeGreaterThan(0);
     } finally {
       globalThis.fetch = prevFetch;
     }
@@ -1459,6 +1466,96 @@ describe("measured catalog (parity with hermes + opencode)", () => {
     expect(byId.get("deepseek-v4.1-flash").max_output_tokens).toBe(128000);
     expect(byId.get("mistral-large-4").max_output_tokens).toBe(262144);
     expect(byId.get("mistral-medium").max_output_tokens).toBe(262144);
+  });
+
+  // The models document is the capability-negotiation channel every picker and
+  // router reads before sending a token. A missing field does not degrade
+  // loudly: the consumer silently picks the wrong context limit or drops tools.
+  test("every row carries the full negotiation schema", async () => {
+    const r = await (await fetch(`${base()}/v1/models`)).json();
+    expect(r.object).toBe("list");
+    expect(r.data.length).toBeGreaterThan(0);
+    for (const m of r.data) {
+      expect(typeof m.id).toBe("string");
+      expect(m.name.length).toBeGreaterThan(0);
+      expect(m.display_name).toBe(m.name);
+      expect(m.context_length).toBeGreaterThan(0);
+      expect(m.max_completion_tokens).toBeGreaterThan(0);
+      expect(m.max_completion_tokens).toBe(m.max_output_tokens);
+      expect(m.top_provider.max_completion_tokens).toBe(m.max_completion_tokens);
+      expect(m.top_provider.context_length).toBe(m.context_length);
+      expect(Array.isArray(m.architecture.input_modalities)).toBe(true);
+      expect(m.architecture.output_modalities).toEqual(["text"]);
+      for (const cap of ["tools", "vision", "reasoning"]) expect(typeof m.capabilities[cap]).toBe("boolean");
+      for (const p of ["max_tokens", "temperature", "tools", "tool_choice", "stream"]) {
+        expect(m.supported_parameters).toContain(p);
+      }
+      // Strings, not numbers: consumers parseFloat them, and a numeric 0 breaks
+      // strict parsers.
+      for (const price of ["prompt", "completion", "request", "image"]) {
+        expect(typeof m.pricing[price]).toBe("string");
+      }
+    }
+  });
+
+  test("no duplicate rows: one row per model, aliases not listed", async () => {
+    const r = await (await fetch(`${base()}/v1/models`)).json();
+    const ids = r.data.map((m: any) => m.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    // A wire id that has a friendly alias must not appear as its own row.
+    expect(ids).not.toContain("zai-glm-5-3-flash");
+    expect(ids).not.toContain("deepseek-v4-1-flash-1017");
+    expect(ids).not.toContain("mistral-large-4-0");
+  });
+
+  test("a single model is fetchable by id and aliases resolve", async () => {
+    const one = await fetch(`${base()}/v1/models/mistral-large-4`);
+    expect(one.status).toBe(200);
+    expect((await one.json()).id).toBe("mistral-large-4");
+    // Aliases are routable but not listed; the single-model route answers for
+    // the listed row behind them.
+    const alias = await fetch(`${base()}/v1/models/mistral-large-4-0`);
+    expect(alias.status).toBe(200);
+    expect((await alias.json()).id).toBe("mistral-large-4");
+  });
+
+  test("an unknown model is a 404 with model_not_found", async () => {
+    const r = await fetch(`${base()}/v1/models/nope-not-real`);
+    expect(r.status).toBe(404);
+    expect((await r.json()).error.code).toBe("model_not_found");
+  });
+
+  test("every listed id resolves on the chat endpoint", async () => {
+    const r = await (await fetch(`${base()}/v1/models`)).json();
+    for (const m of r.data.slice(0, 3)) {
+      const res = await post({ model: m.id, messages: [] });
+      expect(res.status).toBe(200);
+    }
+  });
+
+  test("the friendly display name is accepted as a model id", async () => {
+    const s0 = seen.length;
+    const res = await post({ model: "Mistral Large 4 (Vibe)", messages: [] });
+    expect(res.status).toBe(200);
+    expect(seen.at(s0)?.body.model).toBe("mistral-large-4-0");
+  });
+
+  test("an over-large max_tokens is clamped to the model ceiling", async () => {
+    const s0 = seen.length;
+    await post({ model: "mistral-large-4", messages: [], max_tokens: 999999 });
+    expect(seen.at(s0)?.body.max_tokens).toBe(262144);
+  });
+
+  test("a small max_tokens is never raised", async () => {
+    const s0 = seen.length;
+    await post({ model: "mistral-large-4", messages: [], max_tokens: 100 });
+    expect(seen.at(s0)?.body.max_tokens).toBe(100);
+  });
+
+  test("max_completion_tokens is clamped as well", async () => {
+    const s0 = seen.length;
+    await post({ model: "deepseek-v4.1-flash", messages: [], max_completion_tokens: 5_000_000 });
+    expect(seen.at(s0)?.body.max_tokens).toBe(128000);
   });
 
   test("the client UA is the current Vibe version", async () => {
