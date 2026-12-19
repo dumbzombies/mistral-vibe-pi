@@ -168,3 +168,64 @@ not exist) to itself, proving nothing; they now assert on `keys.list`/cooldown.
 
 Termux: `os.tmpdir()` is `$PREFIX/tmp` and is writable; `/tmp` is not, and writing there
 fails with EACCES (seen with a stray redirect).
+
+## 2026-12-18 — 2.0.0: daemon-less in-process rewrite
+
+### Architectural decision: drop the loopback daemon
+
+The daemon architecture (spawned child, lock file, state file, `isBareRuntime` guard,
+`resolveRuntime` PATH scan, `waitForHandshake` polling, build-id comparison, SIGTERM on
+upgrade) was replaced with an ephemeral in-process `http.Server` on `127.0.0.1:0`.
+
+Why: gemini-app2api's pi extension is 100% in-process. The daemon existed for key/catalog
+state sharing across multiple omp instances — acceptable to give up. The benefits
+(~350 fewer lines, no port allocation race, no stale state files, no unbounded spawn chain
+risk) outweigh the loss of a shared cooldown table.
+
+Key pattern: `getOrBindServer()` caches `bindServer(0)` as a module-level singleton
+(`runningServer` promise). Each host process binds its own ephemeral port. OS picks it;
+`server.address().port` is the actual port. `server.url` is `http://127.0.0.1:<port>/v1`.
+
+### Constants removed
+
+`STATE_FILE`, `LOCK_FILE`, `LOCK_STALE_MS`, `START_TIMEOUT_MS`, `PORT_ATTEMPTS`, the
+module-global `listeningPort`. Also gone: `spawn` import, `openSync`, `rmSync`,
+`writeFileSync`, `basename`, `resolve`, `fileURLToPath`.
+
+`STATE_DIR` is kept — the error log (`omp-errors.log`) still lives there.
+`PORT` constant removed; `MISTRAL_VIBE_PORT` env is now a no-op (accepted but ignored).
+`MISTRAL_VIBE_DAEMON`/`MISTRAL_VIBE_NO_DAEMON` are accepted and ignored.
+`MISTRAL_VIBE_RUNTIME` no longer used (no daemon to spawn).
+
+### Wire API unchanged
+
+All routes, shapes, and normalization preserved. `mode` is always `"in-process"` now.
+`version: BUILD` where `BUILD = "2.0.0"`. `SERVICE = "mistral-vibe-omp"` unchanged.
+
+### `/healthz` port
+
+In the new code, each request reads `req.socket.localPort` for `/healthz` and `/health`
+responses — accurate when multiple independent `bindServer(0)` calls are active (e.g.
+tests spinning up fresh servers).
+
+### Test count
+
+91 tests (was 96). The 5-test drop: four daemon lifecycle tests (state-file reuse, lock
+staleness, SIGTERM, spawn-runtime shim) replaced by 7 in-process server tests. Net gain
+of 3 on that file; two tests removed elsewhere due to fixed-port refactors.
+
+### package-meta.json
+
+New `extensions/package-meta.json` follows the gemini-app2api pi pattern — `piExtensions`
+array for pi publishing, separate from the root `package.json` (which keeps `pi.extensions`
+for omp). Learned from ShawTim/gemini-app2api `extensions/pi/package-meta.json`.
+
+### Gotchas
+
+- Two concurrent `bindServer(0)` calls (e.g. test isolation) each get a different port
+  and each correctly reports their own port in `/healthz`. They share nothing.
+- `bun test` is the authority (91 tests). Pre-existing `tsc TS2504` on `for await (const
+  chunk of req)` is unchanged — bun runs it fine.
+- Error log (`omp-errors.log`) still at `STATE_DIR` = `~/.mistral-vibe/`; rolling still
+  at 256 KiB. No other files written to that directory by the new code.
+- `/api/state` returns `mode: "in-process"` regardless of env vars.

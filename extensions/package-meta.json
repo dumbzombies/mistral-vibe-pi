@@ -1,0 +1,9 @@
+{
+  "name": "mistral-vibe-pi",
+  "version": "2.0.0",
+  "description": "Mistral Vibe for Pi and omp: Vibe-allowance billing, in-process server, /login, /vibe-usage.",
+  "keywords": ["pi-package", "pi-extension", "omp-plugin", "mistral", "vibe", "openai-compatible"],
+  "piExtensions": ["../extensions/mistral-vibe-quota.ts"],
+  "peerDependencies": {},
+  "engines": { "node": ">=22.0.0" }
+}

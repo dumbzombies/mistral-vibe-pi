@@ -10,13 +10,14 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir as osTmpdir } from "node:os";
 import { join } from "node:path";
 
-const MOCK_PORT = 8999;
-process.env.MISTRAL_BASE = `http://127.0.0.1:${MOCK_PORT}`;
+// A fixed upstream port made the file fail with EADDRINUSE whenever a second
+// `bun test` ran (or a stray probe held 8999). Port 0 and MISTRAL_BASE taken
+// from the bound port below keeps runs independent; the env must still be set
+// before the dynamic import, since the extension reads it at module load.
 process.env.MISTRAL_VIBE_KEY = "mstrl_test";
-process.env.MISTRAL_VIBE_PORT = "8870";
-// Tests drive the in-process bind on a throwaway port; the daemon path is
-// exercised separately (test/daemon.test.ts).
-process.env.MISTRAL_VIBE_NO_DAEMON = "1";
+// The server binds 127.0.0.1:0, so its port is only known after `default()`;
+// tests read it from the registered baseUrl. The state dir is for diagnostics
+// (the upstream-rejection log), never for a port.
 process.env.MISTRAL_VIBE_STATE_DIR = join(osTmpdir(), "mv-test-state");
 process.env.VIBE_KEYS = join(osTmpdir(), "mv-test-keys.json");
 writeFileSync(process.env.VIBE_KEYS, JSON.stringify({ keys: [] }));
@@ -35,7 +36,7 @@ const onUpstreamCancel = () => {
 };
 
 const mock = Bun.serve({
-  port: MOCK_PORT,
+  port: 0,
   async fetch(req) {
     const url = new URL(req.url);
     if (req.method === "GET") {
@@ -100,6 +101,10 @@ const mock = Bun.serve({
     return new Response(sse, { headers: { "Content-Type": "text/event-stream" } });
   },
 });
+
+// The mock is bound before the extension loads: the module reads MISTRAL_BASE
+// while it evaluates.
+process.env.MISTRAL_BASE = `http://127.0.0.1:${mock.port}`;
 
 const plugin = await import("../extensions/mistral-vibe-quota.ts");
 
@@ -303,7 +308,7 @@ describe("/login credential chain", () => {
 
     // The original module's server is still the one bound; ask its state how
     // many keys it sees now. Only fingerprints are exposed, never raw keys.
-    const res = await fetch(`http://127.0.0.1:${process.env.MISTRAL_VIBE_PORT}/api/state`);
+    const res = await fetch(`${base()}/api/state`);
     const state: any = await res.json();
     expect(state.keys.list).toHaveLength(2); // env key + auth.json credential
     // A fingerprint is a short prefix plus a hash — enough to tell keys apart,
@@ -344,7 +349,7 @@ describe("/login credential chain", () => {
   });
 
   test("default registration keeps env key working", async () => {
-    const r = await fetch(`http://127.0.0.1:${process.env.MISTRAL_VIBE_PORT}/v1/chat/completions`, {
+    const r = await fetch(`${base()}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer local" },
       body: JSON.stringify({ model: "mistral-large-4-0", messages: [{ role: "user", content: "hi" }] }),
@@ -393,13 +398,13 @@ describe("prefix-cache accounting", () => {
   // Mistral prefix-caches automatically (measured: 1024 of 1053 tokens on a
   // repeated prompt). These counters make the hit rate observable per server.
   test("cached prompt tokens are counted and exposed as a hit rate", async () => {
-    const before: any = await (await fetch(`${process.env.MISTRAL_VIBE_PORT ? `http://127.0.0.1:${process.env.MISTRAL_VIBE_PORT}` : ""}/api/state`)).json();
+    const before: any = await (await fetch(`${base()}/api/state`)).json();
     const cached0 = before.requests.tokens_cached;
     const in0 = before.requests.tokens_in;
 
     await (await post({ model: "mistral-large-4-0", messages: [{ role: "user", content: "x" }] })).text();
 
-    const after: any = await (await fetch(`http://127.0.0.1:${process.env.MISTRAL_VIBE_PORT}/api/state`)).json();
+    const after: any = await (await fetch(`${base()}/api/state`)).json();
     expect(after.requests.tokens_cached - cached0).toBe(1024);
     expect(after.requests.tokens_in - in0).toBe(1053);
     expect(after.requests.cache_hit_pct).toBeGreaterThan(0);

@@ -21,7 +21,7 @@ omp plugin install github:dumbzombies/mistral-vibe-pi
 pi install git:github.com/dumbzombies/mistral-vibe-pi
 ```
 
-Install both if you use both agents; they share the same local server.
+Install both if you use both agents; each process serves itself.
 
 ## First run
 
@@ -33,17 +33,13 @@ Restart the agent, then:
 /vibe-usage   used %, dollars left, reset date, configured keys
 ```
 
-```text
-curl -s http://127.0.0.1:8790/api/state   # counters, cached budget, key fingerprints
-```
-
 `/login` checks the key against the billing endpoint before saving it, so a wrong paste
 fails immediately instead of on the first chat.
 
 Check the install:
 
 ```bash
-omp plugin list    # mistral-vibe-pi@1.3.0
+omp plugin list    # mistral-vibe-pi@2.0.0
 pi list            # git:github.com/dumbzombies/mistral-vibe-pi
 ```
 
@@ -76,14 +72,12 @@ Mistral Large, and a request for 100 stays 100.
 
 ## How it runs
 
-One server per user, shared by every agent on the machine. It binds the first free port from
-8790 and writes `{service, port, pid}` to `~/.mistral-vibe/omp-server.json`. Agents read
-that file and connect; they never probe ports, and a port answering with a different service
-is ignored. `GET /healthz` reports liveness without touching the network.
-
-`/healthz` also reports a `version`, and a daemon is only adopted when it matches the build
-of the code asking. After a plugin upgrade the old daemon is replaced instead of continuing
-to serve the previous model tables and effort clamps.
+Fully in-process. When the extension loads it binds an `http.Server` on
+`127.0.0.1:0` and the OS hands it an ephemeral port; that server is the provider's
+`baseUrl`. There is no child process to spawn, no fixed port to contend for, no lock or
+state file, and no handshake to wait on, so a second agent cannot collide with the first:
+each process serves itself and exits with it. `GET /healthz` reports liveness,
+`service`, `version`, the bound `port` and the model ids.
 
 The HTTP surface answers only to loopback hostnames (`127.0.0.1`, `localhost`, `[::1]`).
 A request whose `Host` names anything else is refused before any route runs, so a
@@ -93,19 +87,14 @@ spend, or POST to burn quota.
 Upstream rejections are appended to `~/.mistral-vibe/omp-errors.log` with the status, model,
 effort, and error body, rolling to `.1` at 256 KiB.
 
-The server needs `bun` or `node >= 22` on `PATH`. A missing runtime is the usual reason the
-provider reports itself unavailable.
-
 ## Configuration
 
 | variable | default | meaning |
 |---|---|---|
 | `MISTRAL_VIBE_KEY` | unset | key to use instead of `/login` |
-| `MISTRAL_VIBE_PORT` | `8790` | first port to try |
-| `MISTRAL_VIBE_STATE_DIR` | `~/.mistral-vibe` | server file, error log |
-| `MISTRAL_VIBE_RUNTIME` | `bun`, then `node` | interpreter for the server |
+| `MISTRAL_VIBE_STATE_DIR` | `~/.mistral-vibe` | error log directory |
 | `MISTRAL_VIBE_VERSION` | `3.1.5` | version in the Vibe `User-Agent` |
-| `MISTRAL_VIBE_NO_DAEMON` | unset | `1` keeps the server inside the agent process |
+| `MISTRAL_VIBE_NO_DAEMON` | unset | accepted and ignored; there is no daemon |
 | `MISTRAL_BASE` | `https://api.mistral.ai` | upstream override |
 
 Keys are read from, in order: the request's `Authorization` header, `MISTRAL_VIBE_KEY`,
@@ -120,6 +109,8 @@ start `pi` once from a terminal to see the error.
 Chat works but quota fails: the key came from the request header only; re-run `/login`.
 The model list is empty in `pi`: run `/login` once; `pi` only shows models from providers
 you have credentials for.
+The bound port changes every session: expected, the OS picks a free one and the provider
+`baseUrl` carries it. Curl the port printed by `/healthz`, not a saved one.
 
 ## Tests
 
@@ -127,8 +118,8 @@ you have credentials for.
 bun test
 ```
 
-96 tests: provider registration, streaming, tool calls, truncation retry, effort clamping,
-key rotation, quota parsing, daemon start/reuse/port-race behaviour, the `/v1/models`
+Provider registration, in-process bind on an ephemeral port, streaming, tool calls,
+truncation retry, effort clamping, key rotation, quota parsing, the `/v1/models`
 capability schema, `max_tokens` clamping, and the fixed regressions in
 `test/bughunt.test.ts`.
 

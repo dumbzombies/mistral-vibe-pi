@@ -1,20 +1,17 @@
-// Mistral Vibe for omp — one daemon per user, plugins are pure clients.
+// Mistral Vibe for omp and pi — the extension is the server, in this process.
 //
-// `ensureDaemon()` owns the lifecycle: read `~/.mistral-vibe/omp-server.json`
-// → `GET /healthz` → reuse; if nothing answers, spawn the same extension file
-// detached (`MISTRAL_VIBE_DAEMON=1 bun <this file>`) and wait for the
-// handshake. The provider then points at that exact port.
+// `default(pi)` binds an `http.Server` on 127.0.0.1:0 (the OS picks a free
+// port) and points the provider at it. There is no child process, no port
+// negotiation, no state file, no lock: the lifetime of the socket is the
+// lifetime of the host that loaded the extension, so there is nothing to
+// reconcile and nothing to leak.
 //
-// Why a daemon rather than a server per omp process: several omp copies used to
-// bind 8790, 8791, … and each held its own catalog cache, budget cache, key
-// cooldown table and request stats, so quota reads disagreed with each other
-// and an upward probe silently pointed a host at somebody else's port. Now one
-// process owns the port and the state; `/healthz` reports `service`, and a
-// client that finds a different service on the port refuses to adopt it.
-//
-// `MISTRAL_VIBE_NO_DAEMON=1` keeps the old in-process behaviour (tests bind a
-// throwaway port directly). `MISTRAL_VIBE_DAEMON=1` forces daemon mode even
-// when the module was imported by a host.
+// The earlier design ran one detached daemon per user and had every plugin act
+// as a client of it, because several omp copies bound 8790, 8791, … with
+// separate catalog/budget caches. An ephemeral in-process bind solves the same
+// collision without a second process: the port is chosen by the kernel, so two
+// hosts never contend, and each host owns its own caches deliberately — the
+// upstream budget is read per request anyway.
 //
 // What it does that a plain baseUrl cannot:
 //   - sends the Vibe User-Agent and `metadata.call_source`, so spend lands on
@@ -31,12 +28,11 @@
 // server reads it per request (credentialKeys()), so login works mid-session.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { spawn } from "node:child_process";
+import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
-import { appendFileSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
 // ---------- constants ----------
 
@@ -49,29 +45,19 @@ function agentAuthFiles(): string[] {
   const agentDir = process.env.PI_AGENT_DIR ?? process.env.OMP_AGENT_DIR ?? join(homedir(), ".omp", "agent");
   return [join(agentDir, "auth.json"), join(homedir(), ".config", "opencode", "auth", "auth.json")];
 }
-const PORT = Number(process.env.MISTRAL_VIBE_PORT ?? 8790);
 const SERVICE = "mistral-vibe-omp";
 /**
  * Identity of the code in this file, reported by `/healthz` and `/api/state`.
  *
- * A daemon outlives the host that spawned it, so after an upgrade the state
- * file still points at a process running the previous tables — old model ids,
- * old effort clamps. Hosts compare this value and refuse to adopt a daemon
- * built from different code. Bump it in the same commit as any wire-visible
- * change.
+ * Hosts and scripts compare it, and an upgrade that changes a wire-visible
+ * shape (model ids, effort clamps, a route's payload) must bump it in the same
+ * commit. 2.0.0 is the in-process build: no daemon, no state file, no shared
+ * port.
  */
-const BUILD = "1.3.0";
+const BUILD = "2.0.0";
 const STATE_DIR = process.env.MISTRAL_VIBE_STATE_DIR ?? join(homedir(), ".mistral-vibe");
-const STATE_FILE = join(STATE_DIR, "omp-server.json");
-/** The port this process actually bound (the daemon may step past a taken one). */
-let listeningPort = PORT;
-const LOCK_FILE = join(STATE_DIR, "omp-server.lock");
 const ERROR_LOG = join(STATE_DIR, "omp-errors.log");
 const ERROR_LOG_MAX = 262144;
-// A lock older than this belongs to a crashed spawn, not a live one.
-const LOCK_STALE_MS = 30_000;
-const START_TIMEOUT_MS = 20_000;
-const PORT_ATTEMPTS = 10;
 const CATALOG_TTL_MS = 10 * 60 * 1000;
 const BUDGET_TTL_MS = 60 * 1000;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
@@ -1045,9 +1031,9 @@ async function loadCatalog(token?: string): Promise<CatalogModel[]> {
       /* try the next catalog shape */
     }
   }
-  // A keyless load must not be cached: the daemon warms the catalog at bind
-  // time, often before /login, and a 10-minute cache of FALLBACK_MODELS would
-  // then hide every real model (63 upstream) for the first logged-in client.
+  // A keyless load must not be cached: the bind warms the catalog immediately,
+  // often before /login, and a 10-minute cache of FALLBACK_MODELS would then
+  // hide every real model (63 upstream) for the first logged-in client.
   const resolved = models?.length ? models : FALLBACK_MODELS.map((m) => catalogEntry(m.id, { context: m.context }));
   routing = buildRouting(resolved);
   if (!models?.length) return resolved;
@@ -1564,19 +1550,19 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
   }
 }
 
-// A host in daemon mode never binds — it only talks to the child — so this
-// label is accurate for whichever process actually serves the route.
-function serverMode(): "daemon" | "in-process" {
-  return process.env.MISTRAL_VIBE_DAEMON === "1" && process.env.MISTRAL_VIBE_NO_DAEMON !== "1"
-    ? "daemon"
-    : "in-process";
-}
+// One architecture, so the label is a constant: `/health` and `/api/state`
+// report it for callers written against the 1.x daemon shape.
+const MODE = "in-process" as const;
 
 function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
     void (async () => {
       const token = bearer(req);
       const path = (req.url ?? "/").split("?")[0];
+      // The listener's own port, taken from the accepted connection rather than
+      // a module global: several binds may live in one process (a host plus a
+      // test), and a shared variable would have one server report another's.
+      const port = req.socket.localPort ?? 0;
       try {
         // A DNS-rebinding page resolves attacker.example to 127.0.0.1 and sends
         // a same-origin GET, so no Origin header appears and the Origin check
@@ -1606,18 +1592,16 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
           return res.end();
         }
         if (path === "/healthz") {
-          // Liveness only: this is the handshake every host polls with a 0.8–1.5 s
-          // timeout, so it must never touch the network. Awaiting loadCatalog()
-          // here made the probe hang for as long as the upstream took to answer
-          // /v1/models, so a host gave up after START_TIMEOUT_MS and refused to
-          // start while the daemon was perfectly healthy (measured: 8 s catalog →
-          // "daemon did not answer within 20s"). The catalog size is reported
-          // only once it is already cached.
+          // Liveness only: it must never touch the network. Awaiting
+          // loadCatalog() here made the probe hang for the whole upstream
+          // catalog fetch, so a poller gave up while the server was healthy
+          // (measured: 8 s catalog). The catalog size is reported only once it
+          // is already cached.
           return sendJson(res, 200, {
             ok: true,
             service: SERVICE,
             version: BUILD,
-            port: listeningPort,
+            port,
             pid: process.pid,
             startedAt: stats.startedAt,
             user_agent: userAgent(),
@@ -1625,15 +1609,14 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
           });
         }
         if (path === "/health") {
-          // `service` is the reuse contract, same as the opencode plugin: a port
-          // answering with our own name belongs to a daemon that can be shared;
-          // anything else is a foreign listener.
+          // `service` stays the identity contract: a probe that finds our name
+          // on a port knows what it reached, and anything else is foreign.
           return sendJson(res, 200, {
             ok: true,
             service: SERVICE,
             version: BUILD,
-            mode: serverMode(),
-            port: listeningPort,
+            mode: MODE,
+            port,
             user_agent: userAgent(),
           });
         }
@@ -1665,7 +1648,7 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
           return sendJson(res, 200, {
             ok: true,
             version: BUILD,
-            mode: serverMode(),
+            mode: MODE,
             user_agent: userAgent(),
             uptime_s: Math.round((Date.now() - stats.startedAt) / 1000),
             // Same shape the opencode plugin serves and bin/vibe-quota.sh reads:
@@ -1721,34 +1704,6 @@ export interface RunningServer {
   close(): Promise<void>;
 }
 
-type StateFile = { service: string; port: number; pid: number; startedAt: number };
-
-function readState(): StateFile | undefined {
-  try {
-    const raw = JSON.parse(readFileSync(STATE_FILE, "utf8")) as Partial<StateFile>;
-    if (typeof raw.port === "number" && raw.port > 0) {
-      return { service: String(raw.service ?? ""), port: raw.port, pid: Number(raw.pid ?? 0), startedAt: Number(raw.startedAt ?? 0) };
-    }
-  } catch {
-    // Missing or torn file: nothing to reuse.
-  }
-  return undefined;
-}
-
-function writeState(state: StateFile): void {
-  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-  const tmp = `${STATE_FILE}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
-  renameSync(tmp, STATE_FILE);
-}
-
-function clearState(pid: number): void {
-  const state = readState();
-  // Another daemon may have replaced ours; only remove our own record.
-  if (state && state.pid !== pid) return;
-  rmSync(STATE_FILE, { force: true });
-}
-
 /**
  * Record an upstream rejection. `openai` clients surface only status + a short
  * message, so without this the reason a body was refused (the 422 class) is
@@ -1769,241 +1724,54 @@ function logUpstreamError(status: number, model: string, effort: unknown, detail
   }
 }
 
-type Handshake = { ok?: boolean; service?: string; version?: string; pid?: number; startedAt?: number; port?: number };
-
-/** GET /healthz from a specific port; undefined when nothing answers. */
-async function healthz(port: number, timeoutMs = 1500): Promise<Handshake | undefined> {
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!res.ok) return undefined;
-    return (await res.json()) as Handshake;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Bind exactly `port`. No probing: a fixed baseURL must never drift. */
-async function bindServer(port: number): Promise<RunningServer> {
-  const handler = createHandler();
-  const server: Server = createServer(handler);
+/**
+ * Bind `port` on loopback; `0` asks the kernel for a free one.
+ *
+ * The port is read back from `server.address()` rather than echoed from the
+ * argument: a request for 0 that reported 0 would advertise
+ * `http://127.0.0.1:0/v1` as the provider's baseUrl and every chat would fail
+ * with a connection refused on port zero.
+ */
+export async function bindServer(port: number): Promise<RunningServer> {
+  const server: Server = createServer(createHandler());
   const bound = Promise.withResolvers<void>();
   const onError = (err: NodeJS.ErrnoException) => bound.reject(err);
   server.once("error", onError);
-  server.listen(port, "127.0.0.1", () => {
-    server.removeListener("error", onError);
-    bound.resolve();
-  });
-  await bound.promise;
-  listeningPort = port;
+  try {
+    server.listen(port, "127.0.0.1", () => {
+      server.removeListener("error", onError);
+      bound.resolve();
+    });
+    await bound.promise;
+  } catch (err) {
+    // A failed bind leaves a handle that would keep the event loop alive.
+    server.close();
+    throw err;
+  }
+  const actual = (server.address() as AddressInfo | null)?.port ?? 0;
   // Warm the catalog now so the first request does not pay for it.
   void loadCatalog().catch(() => undefined);
   return {
-    url: `http://127.0.0.1:${port}/v1`,
-    port,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    url: `http://127.0.0.1:${actual}/v1`,
+    port: actual,
+    close(): Promise<void> {
+      const closed = Promise.withResolvers<void>();
+      server.close(() => closed.resolve());
+      return closed.promise;
+    },
   };
 }
 
-/** A lock left behind by a crashed spawn must not wedge every future start. */
-function takeLock(): boolean {
-  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-  try {
-    writeFileSync(LOCK_FILE, String(process.pid), { flag: "wx", mode: 0o600 });
-    return true;
-  } catch {
-    try {
-      const stat = statSync(LOCK_FILE);
-      if (Date.now() - stat.mtimeMs <= LOCK_STALE_MS) return false;
-      rmSync(LOCK_FILE, { force: true });
-    } catch {
-      return false;
-    }
-  }
-  try {
-    writeFileSync(LOCK_FILE, String(process.pid), { flag: "wx", mode: 0o600 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
- * Release only a lock this process owns. A stale lock that another spawn has
- * already taken over belongs to that spawn now; removing it unconditionally let
- * two daemons race the same port and state file.
- */
-function releaseLock(): void {
-  try {
-    if (readFileSync(LOCK_FILE, "utf8").trim() !== String(process.pid)) return;
-  } catch {
-    return; // already gone
-  }
-  rmSync(LOCK_FILE, { force: true });
-}
-
-/**
- * A JavaScript runtime that can execute this `.ts` file, or `undefined`.
+ * The one server this process serves from, bound on the first call.
  *
- * `process.execPath` is NOT it: Termux's omp launcher execs
- * `$PREFIX/libexec/omp/omp.bin`, so `spawn(execPath, [extension])` starts a
- * whole agent session with the extension path as its prompt — it prints
- * "Working…" into the daemon log, never serves the port, and dies with the
- * session. Worse, that session loads this same extension, which spawns another
- * session: an unbounded spawn chain that fights every other plugin for ports.
- *
- * Bun runs TypeScript natively; node needs `--experimental-strip-types`.
+ * Port 0 means the kernel picks: two hosts, two ports, no coordination. The
+ * promise is cached, not the server, so concurrent callers await the same bind
+ * instead of racing a second listener into existence.
  */
-function resolveRuntime(): { command: string; prefix: string[] } | undefined {
-  const override = process.env.MISTRAL_VIBE_RUNTIME;
-  const dirs = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":");
-  const find = (name: string): string | undefined => {
-    for (const dir of dirs) {
-      if (!dir) continue;
-      try {
-        const candidate = join(dir, name);
-        if (statSync(candidate).isFile()) return candidate;
-      } catch {
-        // not in this dir
-      }
-    }
-    return undefined;
-  };
-  if (override) return { command: override, prefix: [] };
-  const bun = find(process.platform === "win32" ? "bun.exe" : "bun");
-  if (bun) return { command: bun, prefix: [] };
-  const node = find(process.platform === "win32" ? "node.exe" : "node");
-  if (node) return { command: node, prefix: ["--experimental-strip-types"] };
-  return undefined;
-}
-
-const NO_RUNTIME =
-  "no bun or node on PATH to run the mistral-vibe daemon; install bun or set MISTRAL_VIBE_RUNTIME";
-
-/** Spawn this extension file as the detached daemon. */
-function spawnDaemon(): void {
-  const script = fileURLToPath(import.meta.url);
-  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-  const logFd = openSync(join(STATE_DIR, "omp-server.log"), "a", 0o600);
-  const env: NodeJS.ProcessEnv = { ...process.env, MISTRAL_VIBE_DAEMON: "1", MISTRAL_VIBE_NO_DAEMON: "0" };
-  // The child is a bare runtime, not an agent host: drop the agent launcher's
-  // own variables so they cannot reshape it into one.
-  delete env.OMP_BIN_NAME;
-  delete env.OMP_PACKAGE_DIR;
-  delete env.OMP_MANAGED_INSTALL;
-  const runtime = resolveRuntime();
-  if (!runtime) throw new Error(NO_RUNTIME);
-  const child = spawn(runtime.command, [...runtime.prefix, script], {
-    detached: true,
-    cwd: STATE_DIR,
-    stdio: ["ignore", logFd, logFd],
-    env,
-  });
-  child.unref();
-}
-
-type DaemonMatch =
-  | { kind: "ours"; server: RunningServer; pid: number; startedAt: number }
-  | { kind: "foreign"; service: string }
-  | { kind: "stale"; found: string }
-  | { kind: "silent" };
-
-/**
- * Interpret a `/healthz` answer.
- *
- * `ours` requires the current build: a daemon started before an upgrade keeps
- * the old model tables and effort clamps, and silently adopting it means the
- * new code never runs until that process exits. A `stale` daemon is replaced,
- * not shared.
- */
-function classify(ready: Handshake | undefined, port: number): DaemonMatch {
-  if (!ready) return { kind: "silent" };
-  if (ready.service !== SERVICE) return { kind: "foreign", service: ready.service ?? "unknown" };
-  if (ready.version !== BUILD) return { kind: "stale", found: ready.version ?? "unknown" };
-  return {
-    kind: "ours",
-    server: { url: `http://127.0.0.1:${port}/v1`, port, close: async () => undefined },
-    pid: ready.pid ?? 0,
-    startedAt: ready.startedAt ?? 0,
-  };
-}
-
-async function waitForHandshake(): Promise<RunningServer> {
-  const deadline = Date.now() + START_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const state = readState();
-    if (state && state.service === SERVICE) {
-      const match = classify(await healthz(state.port, 800), state.port);
-      // The daemon that answered may itself be an old build: keep waiting for
-      // the one this process spawned rather than adopting a stale one.
-      if (match.kind === "ours") return match.server;
-    }
-    const tick = Promise.withResolvers<void>();
-    setTimeout(tick.resolve, 120);
-    await tick.promise;
-  }
-  const log = join(STATE_DIR, "omp-server.log");
-  let tail = "";
-  try {
-    tail = readFileSync(log, "utf8").trimEnd().split("\n").slice(-5).map((l) => l.slice(0, 200)).join("\n");
-  } catch {
-    // No log yet: the spawn never got that far.
-  }
-  throw new Error(
-    `mistral-vibe: daemon did not answer on 127.0.0.1 within ${START_TIMEOUT_MS / 1000}s (log: ${log})` +
-      (tail ? `\n${tail}` : ""),
-  );
-}
-
-/**
- * Reuse the live daemon, or start one. Never probes upward.
- *
- * A daemon of a different build is replaced: its state file is dropped so this
- * spawn binds the recorded port instead of stepping to the next one, and the
- * old process is asked to exit. Sending SIGTERM is safe — only a daemon of
- * ours is signalled, and its handler is what removes the state file.
- */
-async function ensureDaemon(): Promise<RunningServer> {
-  const state = readState();
-  if (state) {
-    const match = classify(await healthz(state.port), state.port);
-    if (match.kind === "ours") return match.server;
-    if (match.kind === "foreign") {
-      throw new Error(
-        `mistral-vibe: 127.0.0.1:${state.port} answers as service "${match.service}", not "${SERVICE}"; ` +
-          `refusing to adopt it (stale ${STATE_FILE}?)`,
-      );
-    }
-    if (match.kind === "stale") {
-      // Upgrade path: retarget the daemon. The old process may still be
-      // draining; killing it is the only way to free the port for this build.
-      try {
-        if (state.pid > 0) process.kill(state.pid, "SIGTERM");
-      } catch {
-        // Already gone; the state file is the only stale thing left.
-      }
-      rmSync(STATE_FILE, { force: true });
-    }
-  }
-  if (!takeLock()) return waitForHandshake();
-  try {
-    const again = readState();
-    if (again) {
-      const ready = await healthz(again.port);
-      if (ready?.service === SERVICE) {
-        return { url: `http://127.0.0.1:${again.port}/v1`, port: again.port, close: async () => undefined };
-      }
-    }
-    spawnDaemon();
-    return await waitForHandshake();
-  } finally {
-    releaseLock();
-  }
-}
-
-/** Used when daemon mode is disabled (tests, smoke probes). */
-function ensureInProcess(): Promise<RunningServer> {
-  running ??= bindServer(PORT);
-  return running;
+export function getOrBindServer(): Promise<RunningServer> {
+  runningServer ??= bindServer(0);
+  return runningServer;
 }
 
 // ---------- quota rendering ----------
@@ -2132,16 +1900,11 @@ function providerModels(): ProviderModel[] {
 // registered (the only path this build supports).
 let providerForm: "oauth" | "unknown" = "unknown";
 
-let running: Promise<RunningServer> | null = null;
-
-/** Daemon mode unless a test/probe explicitly wants an in-process bind. */
-function daemonMode(): boolean {
-  if (process.env.MISTRAL_VIBE_NO_DAEMON === "1") return false;
-  return true;
-}
+/** The cached bind. Promise, not server: two concurrent loads share one bind. */
+let runningServer: Promise<RunningServer> | null = null;
 
 export default async function mistralVibe(pi: Pi): Promise<void> {
-  const server = daemonMode() ? await ensureDaemon() : await ensureInProcess();
+  const server = await getOrBindServer();
   providerForm = "oauth";
 
   // /login entry via the config form's `oauth` block — the same mechanism the
@@ -2195,117 +1958,4 @@ function registerCommand(pi: Pi): void {
       else console.log(text);
     },
   });
-}
-
-// ---------- daemon entry ----------
-
-// `MISTRAL_VIBE_DAEMON=1 bun <this file>` runs the standalone server. The
-// state file is written only after the socket is actually listening, so a
-// client that sees it can connect; it is removed on clean exit and whenever
-// the process dies with an exception, so a stale record is never reused.
-// NO_DAEMON wins: `daemonMode()` already refuses the daemon path in that case,
-// so honouring DAEMON here would bind the daemon *and* the in-process server on
-// one port. An inherited DAEMON=1 (omp exports it into the extensions it spawns)
-// must never override an explicit opt-out.
-/**
- * Is this process a bare JavaScript runtime?
- *
- * Only such a process may own the daemon. An agent host (omp.bin under Termux,
- * or anything that inherited `MISTRAL_VIBE_DAEMON=1`) would instead load this
- * extension, take the daemon branch, and spawn yet another host — an unbounded
- * chain of sessions that grab ports and die. Refusing here makes that one clear
- * error instead.
- */
-function isBareRuntime(): boolean {
-  // Judged on the binary, not on env: a daemon legitimately inherits the agent's
-  // env (omp exports OMP_MANAGED_INSTALL to every child), but only bun/node can
-  // execute this file. `omp.bin` would instead start a new agent session.
-  const base = basename(process.execPath).toLowerCase();
-  return base === "bun" || base === "bun.exe" || base === "node" || base === "node.exe";
-}
-
-/**
- * Was this file the process entry point (`bun <this file>`), rather than a
- * module some host imported?
- *
- * The daemon branch below calls `process.exit()`, so it must only run in a
- * process whose whole purpose is serving. A host that happens to carry
- * `MISTRAL_VIBE_DAEMON=1` from its parent is a bare runtime *and* an importer:
- * judging by the binary alone let it take the branch, hit EADDRINUSE, and exit
- * before `registerProvider` — the host then loaded no provider at all.
- */
-function isEntryPoint(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return resolve(entry) === fileURLToPath(import.meta.url);
-  } catch {
-    return false;
-  }
-}
-
-if (process.env.MISTRAL_VIBE_DAEMON === "1" && process.env.MISTRAL_VIBE_NO_DAEMON !== "1" && !isBareRuntime()) {
-  console.error(
-    "[mistral-vibe] MISTRAL_VIBE_DAEMON is set but this process is an agent host, not a JS runtime; " +
-      "refusing to start the daemon here",
-  );
-  process.exit(1);
-}
-
-if (
-  process.env.MISTRAL_VIBE_DAEMON === "1" &&
-  process.env.MISTRAL_VIBE_NO_DAEMON !== "1" &&
-  isEntryPoint()
-) {
-  // Only the daemon chooses a port. It prefers the recorded/configured one and,
-  // if something else owns it, takes the first free port in the range and
-  // publishes that in the state file. Clients never probe: they read the file,
-  // so a fixed `baseURL` cannot drift onto a stranger's listener.
-  let server: RunningServer | undefined;
-  for (let candidate = PORT; candidate < PORT + PORT_ATTEMPTS && !server; candidate++) {
-    try {
-      server = await bindServer(candidate);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
-      const owner = await healthz(candidate, 800);
-      // A same-service listener is only worth adopting if it runs this build:
-      // adopting a pre-upgrade daemon would leave the new code unserved, which
-      // is exactly the upgrade trap this build id exists to close.
-      if (owner?.service === SERVICE && owner.version === BUILD) {
-        // An earlier daemon already serves this port (and rewrote state). Leave
-        // its record alone when it is already correct, so a client that reuses
-        // it sees the same pid and start time.
-        writeState({ service: SERVICE, port: candidate, pid: owner.pid ?? 0, startedAt: owner.startedAt ?? Date.now() });
-        process.exit(0);
-      }
-      console.error(`[mistral-vibe] port ${candidate} is held by "${owner ? "another service" : "an unknown listener"}"; trying the next`);
-    }
-  }
-  if (!server) {
-    console.error(`[mistral-vibe] no free port in ${PORT}-${PORT + PORT_ATTEMPTS - 1}; set MISTRAL_VIBE_PORT`);
-    process.exit(1);
-  }
-  const record: StateFile = { service: SERVICE, port: server.port, pid: process.pid, startedAt: stats.startedAt };
-  writeState(record);
-  let closing = false;
-  const shutdown = async () => {
-    if (closing) return;
-    closing = true;
-    clearState(process.pid);
-    await server.close();
-    process.exit(0);
-  };
-  process.on("SIGTERM", () => void shutdown());
-  process.on("SIGINT", () => void shutdown());
-  process.on("uncaughtException", (err) => {
-    clearState(process.pid);
-    console.error("[mistral-vibe daemon]", err);
-    process.exit(1);
-  });
-  process.on("unhandledRejection", (err) => {
-    clearState(process.pid);
-    console.error("[mistral-vibe daemon] unhandled rejection", err);
-    process.exit(1);
-  });
-  console.log(`[mistral-vibe] daemon listening on 127.0.0.1:${server.port} (pid ${process.pid})`);
 }

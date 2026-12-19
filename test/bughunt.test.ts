@@ -18,12 +18,20 @@ type Rec = Record<string, unknown>;
 
 const child = join(import.meta.dir, "bughunt-child.ts");
 
-/** A state dir no developer daemon can satisfy, plus an env free of real keys. */
+/** A state dir no other process can share, plus an env free of real keys. */
 function scratchEnv(): { dir: string; env: Record<string, string> } {
   const dir = mkdtempSync(join(tmpdir(), "mv-bughunt-"));
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
-  for (const k of ["MISTRAL_VIBE_KEY", "VIBE_KEYS", "PI_AGENT_DIR", "OMP_AGENT_DIR", "MISTRAL_VIBE_DAEMON"]) {
+  for (const k of [
+    "MISTRAL_VIBE_KEY",
+    "VIBE_KEYS",
+    "PI_AGENT_DIR",
+    "OMP_AGENT_DIR",
+    "MISTRAL_VIBE_DAEMON",
+    "MISTRAL_VIBE_NO_DAEMON",
+    "MISTRAL_VIBE_PORT",
+  ]) {
     delete env[k];
   }
   return {
@@ -31,8 +39,6 @@ function scratchEnv(): { dir: string; env: Record<string, string> } {
     env: {
       ...env,
       MISTRAL_VIBE_STATE_DIR: dir,
-      MISTRAL_VIBE_NO_DAEMON: "1",
-      MISTRAL_VIBE_PORT: String(8910 + Math.floor(Math.random() * 70)),
       PI_AGENT_DIR: join(dir, "agent"),
       VIBE_KEYS: join(dir, "keys.json"),
       MISTRAL_VIBE_KEY: "mstrl_bughunt",
@@ -160,42 +166,36 @@ describe("bug hunt: stream idle budget", () => {
 });
 
 describe("bug hunt: upgrade and reuse", () => {
-  test("a daemon running older code is not adopted after an upgrade", async () => {
-    // `/healthz` carries a build id and adoption requires it to match, so an
-    // upgrade replaces the pre-upgrade daemon instead of being served by its old
-    // effort tables and model ids. The stub answers as 1.1.0 (no build id).
+  test("a leftover daemon from an older version is not adopted", async () => {
+    // 1.x published `omp-server.json` and hosts reused the listener it named.
+    // 2.x binds its own ephemeral port and must ignore that file: adopting the
+    // old listener would serve an upgrade from the previous build's effort
+    // tables and model ids. The stub answers the 1.1.0 /healthz shape.
     const fake = fakeDaemon();
     try {
       const { dir, env } = scratchEnv();
       writeFileSync(join(dir, "omp-server.json"), JSON.stringify({ service: "mistral-vibe-omp", port: fake.port, pid: 1, startedAt: 1 }));
-      // Daemon mode stays on (no NO_DAEMON, no frozen DAEMON) so `default()`
-      // takes the reuse path a normal host takes.
-      const { result } = await scenario("reuse", {
-        ...env,
-        MISTRAL_VIBE_NO_DAEMON: "0",
-        MISTRAL_VIBE_PORT: String(fake.port + 1),
-      });
-      expect(String(result.baseUrl)).not.toContain(String(fake.port));
+      const { result } = await scenario("reuse", env);
+      const baseUrl = String(result.baseUrl);
+      expect(baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(baseUrl).not.toContain(String(fake.port));
     } finally {
       fake.stop();
     }
   });
 
-  test("a host with MISTRAL_VIBE_DAEMON=1 still registers its provider", async () => {
-    // The daemon branch is gated on being the process entry point, not merely
-    // on DAEMON=1: a host that inherited it registers its provider instead of
-    // hitting EADDRINUSE and calling `process.exit(0)` before that.
+  test("an inherited MISTRAL_VIBE_DAEMON=1 still registers its provider", async () => {
+    // 1.x exported DAEMON=1 into the extensions it loaded, and a host that
+    // inherited it could hit EADDRINUSE and exit before registering. There is
+    // no daemon any more, so the variable must be inert: one provider, one
+    // in-process listener.
     const fake = fakeDaemon();
     try {
       const { env } = scratchEnv();
-      const { out, code } = await scenario("reuse", {
-        ...env,
-        MISTRAL_VIBE_DAEMON: "1",
-        MISTRAL_VIBE_NO_DAEMON: "0",
-        MISTRAL_VIBE_PORT: String(fake.port),
-      });
+      const { out, code, result } = await scenario("reuse", { ...env, MISTRAL_VIBE_DAEMON: "1" });
       expect(code).toBe(0);
       expect(out).toContain("baseUrl");
+      expect(String(result.baseUrl)).not.toContain(String(fake.port));
     } finally {
       fake.stop();
     }

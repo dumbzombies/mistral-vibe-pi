@@ -4,6 +4,36 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantics](https://semver.org/) loosely (major.minor).
 
+## [2.0.0] - 2026-12-18
+
+### Changed
+- The daemon is gone. The extension binds an `http.Server` on
+  `127.0.0.1:0` inside the agent process when it loads; the OS picks the
+  ephemeral port. There is no child process, no port scan from a fixed base,
+  no `spawnDaemon()`, no handshake wait, no `SIGTERM` lifecycle, no runtime
+  probe for `bun`/`node`, and no adoption of a foreign listener.
+- No lock file and no state file: `~/.mistral-vibe/omp-server.json`,
+  `omp-server.lock` and `omp-server.log` are no longer written or read, so a
+  stale file can never point an agent at a dead or foreign server. The
+  error log is unchanged.
+- Two agents on one machine no longer share a single listener; each process
+  owns its own ephemeral server. Nothing to reuse means nothing to race.
+- `MISTRAL_VIBE_PORT`, `MISTRAL_VIBE_RUNTIME` and `MISTRAL_VIBE_DAEMON` no
+  longer do anything; `MISTRAL_VIBE_STATE_DIR` now only locates the error log.
+  `MISTRAL_VIBE_NO_DAEMON` is
+  accepted and ignored, and is now the default state.
+- `BUILD` is `2.0.0`; `SERVICE` stays `mistral-vibe-omp`. `/healthz`,
+  `/health` and `/api/state` keep their shapes, with `mode` always
+  `"in-process"` and `port` reporting the ephemeral port actually bound.
+
+### Unchanged
+- The OpenAI-compatible wire API: `/v1/models`, `/v1/models/{id}`,
+  `/v1/chat/completions` (streaming and not), `/healthz`, `/health`,
+  `/api/state`.
+- The `/login` oauth form, `/vibe-usage`, the model tables, effort ladders,
+  `max_tokens` clamping, key pool precedence and cooldown, stream idle guard,
+  disconnect abort, truncated-tool-call retry and the loopback host check.
+
 ## [1.3.0] - 2026-12-11
 
 ### Added

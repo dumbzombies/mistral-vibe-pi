@@ -59,7 +59,7 @@ footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border
   <p class="tagline">Mistral Vibe for omp, pi and pi-bolt — the $300/month Vibe allowance, billed through a plain OpenAI-compatible surface.</p>
   <div class="badges">
     <span class="badge">MIT license</span>
-    <span class="badge">v1.3.0</span>
+    <span class="badge">v2.0.0</span>
     <span class="badge">loopback only · keys never leave the machine</span>
   </div>
 </header>
@@ -67,7 +67,7 @@ footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border
 <h2>How it works</h2>
 <div class="grid">
   <div class="card step"><span class="stepnum">1</span><h3>Runs locally</h3>
-    <p>A self-contained server binds <code>127.0.0.1</code> (port <code>8790</code>) inside your agent. No daemon to babysit, no proxy to deploy, no Worker.</p></div>
+    <p>An in-process server binds <code>127.0.0.1</code> on an OS-picked ephemeral port when the extension loads. No daemon, no lock or state file, no proxy to deploy, no Worker.</p></div>
   <div class="card step"><span class="stepnum">2</span><h3>Speaks Vibe</h3>
     <p>Every upstream call carries the Vibe client <code>User-Agent</code> plus <code>metadata.call_source: "vibe_code"</code>, so spend draws on the $300/month Vibe allowance instead of the $30 API budget.</p></div>
   <div class="card step"><span class="stepnum">3</span><h3>Keeps thinking honest</h3>
@@ -97,14 +97,14 @@ footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border
 <div class="card">
 <p><code>GET /v1/models</code> is the capability-negotiation channel: one row per model with <code>name</code>, <code>context_length</code>, <code>max_completion_tokens</code>, <code>architecture</code>, <code>capabilities</code>, <code>supported_parameters</code> and string-valued <code>pricing</code>. <code>GET /v1/models/{id}</code> answers for one model, 404s <code>model_not_found</code> otherwise. Wire ids and display names are routable but not listed. <code>max_tokens</code> is clamped to the row's ceiling before the request leaves the process.</p>
 <p><code>GET /api/state</code> on the plugin's port serves counters, a cached budget, key fingerprints and cooldowns — the same JSON that <code>/vibe-usage</code> renders:</p>
-<pre><code>curl -s http://127.0.0.1:8790/api/state | jq '{{.requests, .budget.vibe_budget, .keys}}'</code></pre>
+<pre><code>curl -s http://127.0.0.1:$PORT/api/state | jq '{{.requests, .budget.vibe_budget, .keys}}'</code></pre>
 </div>
 
 <h2>Troubleshooting</h2>
 <ul class="quirks">
 <li><strong>Termux has no <code>/usr/bin/env</code></strong><br><span style="color:var(--muted); font-size:14px;">run <code>node $(readlink -f $(command -v pi))</code> — pi's shebang needs it</span></li>
 <li><strong><code>pi list</code> shows a path for local sources</strong><br><span style="color:var(--muted); font-size:14px;">verification must match the resolved path, not the package name</span></li>
-<li><strong>daemon vs in-process</strong><br><span style="color:var(--muted); font-size:14px;"><code>MISTRAL_VIBE_NO_DAEMON=1</code> forces the in-process bind; the daemon step must be a bare bun/node runtime</span></li>
+<li><strong>the port changes every session</strong><br><span style="color:var(--muted); font-size:14px;">expected — the OS picks a free ephemeral port and the provider <code>baseUrl</code> carries it; <code>/healthz</code> prints the live one. <code>MISTRAL_VIBE_NO_DAEMON</code> is accepted and ignored</span></li>
 
 </ul>
 

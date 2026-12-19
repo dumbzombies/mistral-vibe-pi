@@ -1,10 +1,10 @@
 {
   "name": "mistral-vibe-pi",
-  "version": "1.3.0",
-  "description": "Mistral Vibe for omp and pi: Vibe-allowance billing, /login entry, /vibe-usage",
+  "version": "2.0.0",
+  "description": "Mistral Vibe for omp and pi: Vibe-allowance billing, no daemon—in-process ephemeral server, /login entry, /vibe-usage",
   "type": "module",
   "license": "MIT",
-  "keywords": ["pi-package", "omp-plugin", "mistral", "vibe", "openai-compatible"],
+  "keywords": ["pi-package", "pi-extension", "omp-plugin", "mistral", "vibe", "openai-compatible"],
   "homepage": "https://github.com/dumbzombies/mistral-vibe-pi",
   "repository": {
     "type": "git",
