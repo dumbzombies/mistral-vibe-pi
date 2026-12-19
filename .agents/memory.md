@@ -234,3 +234,67 @@ for omp). Learned from ShawTim/gemini-app2api `extensions/pi/package-meta.json`.
 - Error log (`omp-errors.log`) still at `STATE_DIR` = `~/.mistral-vibe/`; rolling still
   at 256 KiB. No other files written to that directory by the new code.
 - `/api/state` returns `mode: "in-process"` regardless of env vars.
+
+## 2026-12-18 — conformance parity with cfwork-relays/mistral-vibe-cfwork
+
+The private `dumbzombies/cfwork-relays` monorepo (reachable only with `gh`, not plain
+HTTPS) holds `mistral-vibe-cfwork/` — the Workers sibling of this plugin, same upstream,
+same Vibe billing lane, materially ahead on wire correctness. Six behaviours were ported.
+
+### Ported
+
+1. **Allowlist request rebuild** (`CHAT_BODY_KEYS`, `sanitizeChatBody`, `MESSAGE_KEYS`,
+   `sanitizeMessages`). Mistral validates a strict Pydantic schema; ANY undeclared key is
+   a 422 `extra_forbidden` billed round trip. The old 3-field denylist left `logit_bias`,
+   `seed`, `presence_penalty` and every future OpenAI field as a live landmine.
+2. **Per-model sampling gate** (`gateSamplingFields`, `SINGLE_CHOICE_ONLY`,
+   `TOP_LOGPROBS_CAP=20`). `top_k`/`logprobs`/`top_logprobs` are GLM-row only; `n>1` is
+   refused by `deepseek-v4.1-flash` and `mistral-medium`.
+3. **`service_tier` normalization** — `priority`/`fast` need an entitlement no probed plan
+   holds (upstream 403 code 1919), refused locally; `default` dropped; `auto`/
+   `standard_only` forwarded.
+4. **Tier filtering** (`tierFromGrants`, `PAID_ONLY_SLUGS`, `FREE_TIER_EXTRAS`,
+   `fetchGrantedModels`). The key's own `/v1/models` grant list decides the tier: free key
+   sees granted slugs + `glm-5.3-flash` (only reachable as `zai-glm-5-3-flash-vibe-free`,
+   which upstream never lists); probe failure serves the full catalog.
+5. **Stream healing** — L2 tool-args repair ladder (`repairToolArgs`/`balanceJson`:
+   raw parse → fenced-block → brace balance → concat-split → drop), role-first frame
+   synthesis with state surviving retries, usage as a separate `{choices:[],usage}` chunk
+   gated on `include_usage`, and a pure error frame instead of the illegal
+   `finish_reason:"incomplete_reasoning"`.
+6. **SSE heartbeat** `: ping\n\n` every 10 s during upstream silence.
+
+### Bugs the conformance work exposed (both fixed)
+
+- **Routing name collision.** `buildRouting` wrote the display-name key last, and upstream
+  labels `mistral-large-4`, `mistral-large-4-0` and `mistral-large-latest` all
+  `"mistral-large-4"`. `/v1/models/mistral-large-4` returned the `-latest` row — output
+  ceiling 8192 instead of 262144 — so every client clamped against the wrong limit.
+  Fix: ids and wire ids claim keys first; a display name may only fill an unclaimed key.
+- **Triplicate rows for one model.** Dedupe keyed on the raw id, so the three spellings
+  above each became a listed row with a different output limit. Fix: `WIRE_ALIASES` now
+  enumerates the measured alias groups (mistral-large, mistral-medium, codestral, ministral,
+  glm) and dedupe canonicalizes through `friendlyId`. Do NOT group on `name` —
+  `magistral-medium-latest` carries `"mistral-medium-latest"` yet is a different model,
+  and the OCR 3.0/4.1 rows would merge.
+
+### Models contract: only chat models may be listed
+
+The upstream grant list is 50+ ids covering embeddings, OCR, TTS, transcription and
+moderation; only a minority answers `/v1/chat/completions`. Listing them all breaks the
+contract — a picker offers `codestral-embed`, the user picks it, every turn 400s. `isChatModel`
+filters on family markers (`embed`, `ocr`, `-tts`, `transcribe`, `realtime`, `-moderation`,
+`-fim`, `voxtral`) and admits anything matching `FALLBACK_MODELS`. Result: 50 → 24 rows,
+all 24 verified to answer chat.
+
+### Gotchas
+
+- `bun test` is the authority (101 tests). A probe script importing the extension must
+  point at the repo path, not `~/.omp/plugins/node_modules/...` — importing the installed
+  copy silently tests stale code (this cost a debugging cycle).
+- Reasoning models starve at tiny `max_tokens` (3 tokens → 502 "exhausted max_tokens on
+  reasoning"). That is the recovery working, not a broken model; verify catalog
+  reachability at `max_tokens >= 2048`.
+- `mistral-vibe-cfwork`'s `STREAM_IDLE_MS` is 300 s deliberately: it matches the real
+  client's own idle timeout (vibe 3.2.3, `DEFAULT_API_STREAM_IDLE_TIMEOUT`). A 90 s relay
+  cut killed turns the client would still have waited on.

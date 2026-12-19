@@ -368,6 +368,27 @@ const WIRE_MODELS: Record<string, string> = {
  */
 const WIRE_ALIASES: Record<string, string> = {
   "zai-glm-5-3-flash-vibe-free": "glm-5.3-flash",
+  // Upstream lists the same weights under dated, `-latest` and legacy
+  // spellings, all with one display name. Grouping on the name is not safe —
+  // `magistral-medium-latest` carries `mistral-medium-latest` yet is a
+  // different model — so the aliases are enumerated from the live catalog
+  // instead. Only spellings proven to name identical weights belong here.
+  "mistral-large-4-0": "mistral-large-4",
+  "mistral-large-latest": "mistral-large-4",
+  "mistral-medium-latest": "mistral-medium",
+  "mistral-medium-3-5": "mistral-medium",
+  "mistral-medium-3.5": "mistral-medium",
+  "mistral-medium-3": "mistral-medium",
+  "mistral-medium-2604": "mistral-medium",
+  "codestral-2508": "codestral-latest",
+  "mistral-code-latest": "codestral-latest",
+  "mistral-code-fim-latest": "codestral-latest",
+  "ministral-14b-2512": "ministral-14b-latest",
+  "ministral-8b-2512": "ministral-8b-latest",
+  "ministral-3b-2512": "ministral-3b-latest",
+  "zai-glm-5": "glm-5.3",
+  "zai-glm-latest": "glm-5.3",
+  "glm-5-latest": "glm-5.3",
 };
 
 /** Wire id for any accepted model id (friendly, aliased slug, or already wire). */
@@ -1405,6 +1426,43 @@ function canonicalModelId(id: string): string {
     .replace(/[._]/g, "-");
 }
 
+/**
+ * Is this id a chat model the completions endpoint will serve?
+ *
+ * The upstream `/v1/models` grant list is a catalog of everything the account
+ * may call — embeddings, OCR, TTS, transcription, moderation — and only a
+ * minority of it answers `/v1/chat/completions`. Listing all of it violates the
+ * models contract: a picker offers `codestral-embed`, the user selects it, and
+ * every turn fails 400. Anything not proven to be a chat model is withheld.
+ *
+ * FALLBACK_MODELS is the proven set; an upstream row is admitted when its id
+ * or family matches one of them, or when nothing in its family is known to be
+ * non-chat.
+ */
+const NON_CHAT_MARKERS = [
+  "embed",
+  "ocr",
+  "-tts",
+  "transcribe",
+  "realtime",
+  "-moderation",
+  "-fim",
+  "voxtral",
+];
+
+function isChatModel(id: string, caps?: Rec): boolean {
+  // An explicit capability claim from upstream settles it.
+  if (typeof caps?.completion_chat === "boolean") return caps.completion_chat;
+  const lower = id.toLowerCase();
+  // `voxtral-*` is speech in every spelling the catalog carries, so the family
+  // marker is checked before the chat fallback.
+  if (NON_CHAT_MARKERS.some((marker) => lower.includes(marker))) return false;
+  if (FALLBACK_MODELS.some((m) => canonicalModelId(m.id) === canonicalModelId(id))) return true;
+  // Unknown id in a family with no non-chat marker: admit it rather than hide a
+  // model the account may be paying for.
+  return true;
+}
+
 /** Parameter list derived from verified capabilities, sorted for stable ETags. */
 function parameterList(caps: CatalogModel["capabilities"]): string[] {
   const base = ["max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "tools", "tool_choice"];
@@ -1498,10 +1556,18 @@ let routing: Map<string, CatalogModel> | null = null;
  */
 function buildRouting(models: CatalogModel[]): Map<string, CatalogModel> {
   const map = new Map<string, CatalogModel>();
+  // Ids and wire ids claim a key first; a display name may only fill a key no
+  // id took. Upstream labels both `mistral-large-4` and `mistral-large-latest`
+  // with the display name "mistral-large-4", so a name that overwrote an id
+  // sent `/v1/models/mistral-large-4` to the -latest row (8192 output, not
+  // 262144) and every client clamped against the wrong ceiling.
   for (const row of models) {
     map.set(row.id.toLowerCase(), row);
     map.set(wireModel(row.id).toLowerCase(), row);
-    map.set(row.name.toLowerCase(), row);
+  }
+  for (const row of models) {
+    const name = row.name.toLowerCase();
+    if (!map.has(name)) map.set(name, row);
   }
   return map;
 }
@@ -1773,9 +1839,23 @@ async function loadCatalog(token?: string): Promise<CatalogModel[]> {
               ? entry.max_completion_tokens
               : undefined;
         const name = typeof entry?.name === "string" && entry.name ? entry.name : undefined;
+        // Only chat models belong in a list whose ids the chat endpoint must
+        // accept; embedding/OCR/TTS/transcription rows answer 400 there.
+        if (!isChatModel(id, rec(entry?.capabilities))) continue;
         const row = catalogEntry(id, { context, output, caps: rec(entry?.capabilities), name });
-        const canon = canonicalModelId(row.id);
-        if (!deduped.has(canon)) deduped.set(canon, row);
+        // Group by the catalog identity, not the raw id. Upstream lists
+        // `mistral-large-4`, `mistral-large-4-0` and `mistral-large-latest`
+        // under one display name; friendlyId folds the wire spellings onto the
+        // catalog id, so all three canonicalize together and the picker shows
+        // one entry instead of three with different output limits.
+        const canon = canonicalModelId(Object.hasOwn(MODEL_NAMES, row.id) ? row.id : friendlyId(row.id));
+        const prior = deduped.get(canon);
+        // A row whose id is the catalog name wins over a snapshot alias: it is
+        // the one the picker lists and the one the output ceiling is measured
+        // against.
+        if (!prior || (!Object.hasOwn(MODEL_NAMES, prior.id) && Object.hasOwn(MODEL_NAMES, row.id))) {
+          deduped.set(canon, row);
+        }
       }
       const mapped = [...deduped.values()];
       if (mapped.length) {
