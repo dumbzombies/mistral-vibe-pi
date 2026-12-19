@@ -2800,28 +2800,54 @@ async function quotaText(): Promise<string> {
 
 // ---------- provider models ----------
 
-function providerModels(): ProviderModel[] {
+/**
+ * The models the host's picker offers.
+ *
+ * Derived from the live, tier-filtered catalog rather than a hardcoded list: a
+ * fixed list is wrong for every key it was not measured on — it offered five
+ * models on a key granted thirty-seven, and offered paid models to a free key
+ * that answers 403 tier_not_allowed on them. `loadCatalog` has already applied
+ * the grant filter and the chat-only filter by the time this runs.
+ *
+ * Falls back to FALLBACK_MODELS when the catalog cannot be loaded, so a host
+ * that starts offline still has a working provider.
+ */
+const PI_THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh"] as const;
+
+/** pi thinking levels mapped onto the levels this model accepts. */
+function thinkingMapFor(id: string): Record<string, string | null> | undefined {
+  const wire = wireModel(id);
+  const table = Object.hasOwn(REASONING_EFFORTS, wire) ? REASONING_EFFORTS[wire] : undefined;
+  if (!table) return undefined;
+  const map: Record<string, string | null> = {};
+  for (const level of PI_THINKING_LEVELS) map[level] = mapReasoning(level, wire) ?? null;
+  return map;
+}
+
+async function providerModels(token?: string): Promise<ProviderModel[]> {
   const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  // maxTokens: measured output ceilings (2026-11-27). `mistral-large-4-0`
-  // enforces 262144 upstream ("supports at most 262144 completion tokens");
-  // the others accept anything up to 2M, so these are conservative serving
-  // caps, not upstream limits.
-  return [
-    { id: "glm-5.3", name: "GLM 5.3 (Vibe)", maxTokens: 131072, vision: false, contextWindow: 1048576, thinking: GLM_EFFORT },
-    { id: "glm-5.3-flash", name: "GLM 5.3 Flash (Vibe)", maxTokens: 131072, vision: true, contextWindow: 1048576, thinking: GLM_EFFORT },
-    { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash (Vibe)", maxTokens: 128000, vision: true, contextWindow: 1048576, thinking: DEEPSEEK_EFFORT },
-    { id: "mistral-large-4", name: "Mistral Large 4 (Vibe)", maxTokens: 262144, vision: true, contextWindow: 1048576, thinking: LARGE_EFFORT },
-    { id: "mistral-medium", name: "Mistral Medium (Vibe)", maxTokens: 262144, vision: true, contextWindow: 262144, thinking: NO_LOW },
-  ].map((m) => ({
-    id: m.id,
-    name: m.name,
-    maxTokens: m.maxTokens,
-    reasoning: true,
-    thinkingLevelMap: m.thinking,
-    input: (m.vision ? ["text", "image"] : ["text"]) as ("text" | "image")[],
-    cost: zero,
-    contextWindow: m.contextWindow,
-  }));
+  let rows: CatalogModel[];
+  try {
+    rows = await loadCatalog(token);
+  } catch {
+    rows = FALLBACK_MODELS.map((m) => catalogEntry(m.id, { context: m.context }));
+  }
+  return rows.map((row) => {
+    const model: ProviderModel = {
+      id: row.id,
+      name: row.name,
+      maxTokens: row.max_completion_tokens,
+      reasoning: row.capabilities.reasoning,
+      input: row.capabilities.vision ? ["text", "image"] : ["text"],
+      cost: zero,
+      contextWindow: row.context_length,
+    };
+    // A model that rejects every sampled level must not advertise any: an
+    // unlisted definition would let the picker offer a level upstream 400s on.
+    const thinking = row.capabilities.reasoning ? thinkingMapFor(row.id) : undefined;
+    if (thinking && Object.values(thinking).some((v) => v !== null)) model.thinkingLevelMap = thinking;
+    return model;
+  });
 }
 
 // ---------- extension ----------
@@ -2847,7 +2873,7 @@ export default async function mistralVibe(pi: Pi): Promise<void> {
     baseUrl: server.url,
     api: "openai-completions",
     compat: { supportsStore: false, supportsReasoningEffort: true, maxTokensField: "max_tokens" },
-    models: providerModels(),
+    models: await providerModels(),
     oauth: {
       name: "Mistral Vibe API key",
       loginLabel: "Paste a Mistral Vibe key",

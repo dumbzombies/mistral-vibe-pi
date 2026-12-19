@@ -153,15 +153,16 @@ describe("mistral-vibe omp plugin (in-process server)", () => {
     expect(commandNames).toEqual(["vibe-usage"]);
   });
 
-  test("provider points at the loopback server with the 5 models", () => {
+  test("provider models are derived from the catalog, not hardcoded", async () => {
     expect(provider!.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/);
     expect(provider!.api).toBe("openai-completions");
-    // The picker renders model ids, so the registered ids are the friendly
-    // ones; normalizeBody maps them to Mistral wire ids on the way out.
-    expect(provider!.models.map((m) => m.id)).toEqual([
-      "glm-5.3", "glm-5.3-flash", "deepseek-v4.1-flash",
-      "mistral-large-4", "mistral-medium",
-    ]);
+    // The picker must offer exactly what `/v1/models` lists: one source of
+    // truth. A hardcoded list was wrong for every key it was not measured on —
+    // five rows offered on a key granted thirty-seven, and paid rows offered to
+    // a free key that answers 403 tier_not_allowed on them.
+    const listed = (await (await fetch(`${base()}/v1/models`)).json()).data.map((m: { id: string }) => m.id);
+    expect(listed.length).toBeGreaterThan(0);
+    expect(provider!.models.map((m) => m.id)).toEqual(listed);
   });
 
   test("friendly ids translate to the wire, and wire ids stay accepted", async () => {
