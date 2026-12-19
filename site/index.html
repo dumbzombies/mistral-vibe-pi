@@ -95,7 +95,7 @@ footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border
 
 <h2>Quota &amp; state</h2>
 <div class="card">
-<p><code>GET /v1/models</code> is the capability-negotiation channel: one row per model with <code>name</code>, <code>context_length</code>, <code>max_completion_tokens</code>, <code>architecture</code>, <code>capabilities</code>, <code>supported_parameters</code> and string-valued <code>pricing</code>. <code>GET /v1/models/{id}</code> answers for one model, 404s <code>model_not_found</code> otherwise. Wire ids and display names are routable but not listed. <code>max_tokens</code> is clamped to the row's ceiling before the request leaves the process.</p>
+<p><code>GET /v1/models</code> is the capability-negotiation channel: one row per model with <code>name</code>, <code>context_length</code>, <code>max_completion_tokens</code>, <code>architecture</code>, <code>capabilities</code>, <code>supported_parameters</code> and honestly-stamped <code>pricing</code> (<code>null</code> + <code>pricing_source:"unknown"</code>, because a Vibe subscription has no per-token rate). <code>GET /v1/models/{id}</code> answers for one model, 404s <code>model_not_found</code> otherwise. Wire ids and display names are routable but not listed. <code>max_tokens</code> is clamped to the row's ceiling before the request leaves the process.</p>
 <p><code>GET /api/state</code> on the plugin's port serves counters, a cached budget, key fingerprints and cooldowns — the same JSON that <code>/vibe-usage</code> renders:</p>
 <pre><code>curl -s http://127.0.0.1:$PORT/api/state | jq '{{.requests, .budget.vibe_budget, .keys}}'</code></pre>
 </div>

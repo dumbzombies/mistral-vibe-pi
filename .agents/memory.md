@@ -10,10 +10,15 @@ slipped in".
 ### Contracts changed (wire-visible, bump `BUILD`)
 
 - `/v1/models` rows carry the full negotiation schema: `name`/`display_name` (from
-  `MODEL_NAMES`, which is also the routable display name), `created: MODEL_EPOCH`,
+  `MODEL_NAMES`, which is also the routable display name), `description` (from
+  `MODEL_DESCRIPTIONS`, falling back to `` `${name} via Mistral Vibe` ``),
+  `created: MODEL_EPOCH`,
   `context_length`, `max_completion_tokens` (+ legacy `max_output_tokens` mirror),
-  `top_provider`, `architecture`, `capabilities.{tools,vision,reasoning,streaming,json_mode,function_calling}`,
-  sorted `supported_parameters`, string-valued `pricing`.
+  `top_provider`, `architecture`, `capabilities.{tools,vision,reasoning,streaming,json_mode,function_calling,parallel_tool_calls}`,
+  sorted `supported_parameters`, and `pricing: null` + `pricing_known: false` +
+  `pricing_source: "unknown"` + `per_request_limits: null`. A Vibe subscription bills an
+  allowance, not tokens, so there is no per-token rate: a hard-coded `"0"` would be read
+  as "free" by every price-sorting picker. `test/plugin.test.ts` pins this row shape.
 - `GET /v1/models/{id}` → row, or 404 `{error:{code:"model_not_found"}}`. Only listed ids
   answer; wire ids/display names resolve but return the listed row.
 - `catalogEntry()` derives every field; `parameterList()` builds `supported_parameters`

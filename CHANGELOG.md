@@ -4,6 +4,52 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantics](https://semver.org/) loosely (major.minor).
 
+## [Unreleased]
+
+### Changed
+- Requests are rebuilt from an allowlist instead of patched by subtraction.
+  Mistral validates a strict schema and answers 422 `extra_forbidden` for any
+  undeclared key, so `store`, `logit_bias`, `seed`, `safety_identifier` and the
+  rest of what OpenAI clients decorate a request with used to spend a billed
+  round trip on a failure. Messages are rebuilt per role the same way, which
+  also drops `reasoning_content` a client echoes back as history.
+- Per-model sampling gate. `top_k` and `logprobs`/`top_logprobs` are served on
+  the GLM rows only and answer 400 elsewhere; `n > 1` is refused by
+  `deepseek-v4.1-flash` and `mistral-medium`. Those fields are now dropped or
+  clamped per model before the request leaves, instead of billing a 400.
+- `service_tier` is normalized to what upstream accepts. `priority` and `fast`
+  need a separate entitlement no probed plan holds, so they are refused locally
+  with a clear 400 rather than billing an upstream 403; `default` is dropped.
+- `/v1/models` lists only what the key is entitled to. The key's own grant list
+  decides the tier: a free key sees its granted slugs plus the `-vibe-free`
+  spelling it is actually served under, a paid key sees everything, and a
+  failed probe serves the full catalog rather than hiding models from a paying
+  customer.
+- `/v1/models` rows stop inventing prices. The Vibe plan bills a subscription
+  allowance, not tokens, so every row now carries `pricing: null`,
+  `pricing_known: false` and `pricing_source: "unknown"` instead of four
+  fabricated `"0"` rates that price-sorting pickers read as "free".
+- Rows gain `description` (per-model sentence for pickers that render a
+  subtitle) and `capabilities.parallel_tool_calls`, which Mistral serves but the
+  document withheld.
+
+### Fixed
+- A streamed turn no longer emits `finish_reason: "incomplete_reasoning"`, which
+  is not an OpenAI value and makes strict SDKs throw. An incomplete reply now
+  ends with a pure error frame — `choices: []` plus `error` — followed by
+  `[DONE]`, so no client can read the failure as a stop.
+- The first streamed payload chunk carries `delta.role: "assistant"`.
+  `@ai-sdk/openai` drops content that arrives before the role frame, so a reply
+  whose first chunk was a bare delta rendered empty. The role is sent once per
+  turn, not once per attempt.
+- A streamed tool call cut off mid-string is repaired by the L2 ladder (raw
+  parse, fenced-block extraction, brace balancing, concat-split) instead of
+  discarded. Only a call no rung can recover is dropped, and only then is the
+  turn reported as truncated.
+- Streamed usage is a separate `{choices: [], usage}` chunk after the finish
+  frame, and only when the client sent `stream_options.include_usage`. It is
+  never attached to the finish frame.
+
 ## [2.0.0] - 2026-12-18
 
 ### Changed

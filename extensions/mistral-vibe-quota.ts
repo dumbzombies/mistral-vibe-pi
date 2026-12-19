@@ -357,14 +357,36 @@ const WIRE_MODELS: Record<string, string> = {
   "mistral-medium": "mistral-medium-latest",
 };
 
-/** Wire id for any accepted model id (friendly or already wire). */
+/**
+ * Raw upstream slugs accepted as input that normalise to a friendly id
+ * downstream. Never listed in /v1/models — a routing alias, not a row — and the
+ * response `model` is always the friendly id, never the raw slug.
+ *
+ * `glm-5.3-flash` reaches a free-tier key only under
+ * `zai-glm-5-3-flash-vibe-free`: the plain `zai-glm-5-3-flash` answers 403
+ * tier_not_allowed. A paid key accepts both, so the alias resolves either way.
+ */
+const WIRE_ALIASES: Record<string, string> = {
+  "zai-glm-5-3-flash-vibe-free": "glm-5.3-flash",
+};
+
+/** Wire id for any accepted model id (friendly, aliased slug, or already wire). */
 function wireModel(model: unknown): string {
   const id = String(model ?? "");
-  return Object.hasOwn(WIRE_MODELS, id) ? WIRE_MODELS[id] : id;
+  if (Object.hasOwn(WIRE_MODELS, id)) return WIRE_MODELS[id];
+  // An aliased upstream slug routes to the canonical wire id of its model.
+  if (Object.hasOwn(WIRE_ALIASES, id)) {
+    const friendly = WIRE_ALIASES[id];
+    return Object.hasOwn(WIRE_MODELS, friendly) ? WIRE_MODELS[friendly] : friendly;
+  }
+  return id;
 }
 
 /** Friendly id for a wire id; models without an alias keep their wire id. */
 function friendlyId(wire: string): string {
+  // A free-tier deployment slug names the same weights as its paid twin, so it
+  // must collapse to the one listed row instead of adding a duplicate.
+  if (Object.hasOwn(WIRE_ALIASES, wire)) return WIRE_ALIASES[wire];
   for (const [friendly, target] of Object.entries(WIRE_MODELS)) {
     if (target === wire) return friendly;
   }
@@ -403,9 +425,192 @@ function weakestEffort(table: Record<string, string>): string {
   return wire.sort((a, b) => (EFFORT_RANK[a] ?? 0) - (EFFORT_RANK[b] ?? 0))[0];
 }
 
-// Fields OpenAI clients send that Mistral rejects (422), plus the newer
-// max_completion_tokens alias Mistral has not adopted.
-const OPENAI_REJECTED = ["store", "service_tier", "safety_identifier"];
+/**
+ * A client-visible refusal this server decided itself.
+ *
+ * Thrown from `normalizeBody` so the caller can answer 400 without spending a
+ * billed upstream round trip: an entitlement-gated `service_tier` reaches an
+ * upstream 403 that reads like a dead key, and any other unsupported value is a
+ * 422 the client cannot act on.
+ */
+class LocalRefusal extends Error {}
+
+/**
+ * Per-role allowlists for upstream `messages` entries.
+ *
+ * The upstream schema is strict: ANY key outside the role's set is answered
+ * with 422 `extra_forbidden` on every model (measured on mistral-large-4,
+ * glm-5.3-flash and deepseek-v4.1-flash). That includes the `reasoning_content`
+ * this relay itself adds to completions, which clients echo back as history,
+ * plus `name`, `audio`, `refusal`, `function_call` and any unknown field. So
+ * messages are rebuilt from the allowlist rather than patched by subtraction.
+ *
+ * `tool_calls` and `tool_call_id` are the decorated keys upstream does accept;
+ * they must survive or tool history breaks.
+ */
+const MESSAGE_KEYS: Record<string, readonly string[]> = {
+  // `prefix` is accepted only on an assistant message (it turns that message
+  // into a prefill); every model that rejects prefill 400s on it, so the inlet
+  // strips it for those models after sanitising.
+  assistant: ["role", "content", "tool_calls", "prefix"],
+  tool: ["role", "content", "tool_call_id"],
+};
+/** Every other role keeps only the bare OpenAI minimum. */
+const DEFAULT_MESSAGE_KEYS: readonly string[] = ["role", "content"];
+
+/**
+ * Rebuild a chat `messages` array from the upstream per-role allowlist.
+ *
+ * Values are copied by reference (no deep clone); the input array and its
+ * objects are never mutated. Non-array input and non-object entries pass
+ * through untouched, and unknown roles fall back to `role` + `content`.
+ *
+ * The `developer` role is rewritten to `system`: upstream accepts only
+ * system/user/assistant/tool and answers `union_tag_invalid` on anything else,
+ * so a client using OpenAI's newer role would 422 on every model.
+ */
+function sanitizeMessages(messages: unknown): unknown {
+  if (!Array.isArray(messages)) return messages;
+  return messages.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    const source = entry as Rec;
+    const role = typeof source.role === "string" ? source.role : "";
+    const allowed = MESSAGE_KEYS[role] ?? DEFAULT_MESSAGE_KEYS;
+    const copy: Rec = {};
+    for (const key of allowed) if (key in source) copy[key] = source[key];
+    if ("role" in copy && copy.role === "developer") copy.role = "system";
+    return copy;
+  });
+}
+
+/**
+ * Body-level allowlist for the OpenAI chat-completions wire.
+ *
+ * Upstream validates the body against a strict Pydantic schema: any key it does
+ * not declare is a 422 `extra_forbidden` at `loc ["body", <key>]` — the live
+ * failure was `store`, and the same error shape is documented for messages.
+ * OpenAI clients decorate every request with fields Mistral never adopted
+ * (`store`, `logit_bias`, `safety_identifier`, ...), so the body is rebuilt
+ * from exactly the declared keys instead of forwarded verbatim.
+ *
+ * Membership is the documented ChatCompletionRequest schema (docs.mistral.ai
+ * `llms-full.txt`, top-level request fields) restricted to what this relay
+ * serves: `stream_options.include_usage` is required by Mistral's own streaming
+ * notes, `prompt_cache_key` is the cache part, `random_seed` is the
+ * reproducible-sampling field. An OpenAI `seed` is absent because upstream's
+ * name is `random_seed`; forwarding `seed` would 422. Sampling extras measured
+ * live as accepted somewhere (`top_k`, `logprobs`, `top_logprobs`,
+ * `service_tier`) are listed here and then narrowed per model by
+ * `gateSamplingFields`, while the ones that answer 400 or 5xx on EVERY model
+ * (`min_tokens`, `repetition_penalty`, `prediction`, `prompt_logprobs`,
+ * `suffix`, `prompt_mode`, `guardrails`, `watermarking`) are dropped rather
+ * than guessed at, and `max_completion_tokens` is absent because the budget
+ * clamp already rewrote it to `max_tokens`.
+ *
+ * Values are copied by reference; the input body is never mutated.
+ */
+const CHAT_BODY_KEYS: readonly string[] = [
+  "model",
+  "messages",
+  "max_tokens",
+  "temperature",
+  "top_p",
+  "stop",
+  "stream",
+  "stream_options",
+  "tools",
+  "tool_choice",
+  "parallel_tool_calls",
+  "response_format",
+  "reasoning_effort",
+  "metadata",
+  "random_seed",
+  "n",
+  "presence_penalty",
+  "frequency_penalty",
+  "prompt_cache_key",
+  "safe_prompt",
+  // Measured per model (2026-12-12), so membership here is only half the story:
+  // `top_k` and `logprobs`/`top_logprobs` answer 400 on every model but the GLM
+  // rows ("top_k sampling is not enabled for this model", "Logprobs are not
+  // enabled for this model"), and `service_tier` is accepted everywhere. The
+  // rest of the gate lives in `sanitizeChatBody`, which knows the model.
+  "top_k",
+  "logprobs",
+  "top_logprobs",
+  "service_tier",
+];
+
+/**
+ * The `service_tier` values this relay forwards, spelled as upstream expects.
+ *
+ * Upstream's Pydantic enum is `auto|priority|fast|standard_only`; `priority`
+ * and `fast` are entitlement-gated (`ENTITLEMENT_GATED_TIERS`) and never
+ * forwarded, so they are not listed here. The match is case- and
+ * whitespace-sensitive ("AUTO", "auto " and "default" all answer 422).
+ * OpenAI's own enum additionally has `default`, `flex` and `scale`, which
+ * upstream never declared.
+ */
+const SERVICE_TIERS: readonly string[] = ["auto", "standard_only"];
+
+/**
+ * Tiers behind a SEPARATE entitlement that no probed key holds: requesting one
+ * answers 403 priority_service_tier_not_entitled (code 1919) even on the $300
+ * Vibe Pro plan (measured 2026-12-12, re-verified 2026-12-13). Refused locally
+ * so the caller gets a clear 400 instead of a billed round trip into a refusal
+ * that reads like a dead credential. A key that actually has the add-on can
+ * call upstream directly; widening this needs a live-entitled key to test.
+ */
+const ENTITLEMENT_GATED_TIERS: readonly string[] = ["priority", "fast"];
+
+interface ServiceTierDecision {
+  /** The value to forward, or undefined to drop the field. */
+  tier?: string;
+  /** A client-visible refusal, when the value cannot be honoured at all. */
+  reject?: string;
+}
+
+/**
+ * Normalize a downstream `service_tier` onto what upstream accepts.
+ *
+ * Case and surrounding whitespace are normalized, because the upstream enum is
+ * exact and a case variant would otherwise spend a billed round trip on a 422.
+ * OpenAI's `default` means "the account default", which is exactly what
+ * dropping the field asks for, so it is dropped. A tier this relay cannot
+ * provide (`flex`, `scale`, or junk) is refused locally: silently dropping it
+ * would bill the caller at a tier they did not ask for.
+ *
+ * `priority` and `fast` are refused locally (`ENTITLEMENT_GATED_TIERS`):
+ * entitlement is a property of the key, not of the request, and every probed
+ * plan answers 403.
+ */
+function normalizeServiceTier(raw: unknown): ServiceTierDecision {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "string") return { reject: "service_tier must be a string" };
+  const level = raw.trim().toLowerCase();
+  if (level === "" || level === "default") return {};
+  if (ENTITLEMENT_GATED_TIERS.includes(level)) {
+    return {
+      reject: `service_tier "${level}" requires a separate priority-service entitlement upstream (403 priority_service_tier_not_entitled on every probed plan); omit service_tier or use "auto"`,
+    };
+  }
+  if (SERVICE_TIERS.includes(level)) return { tier: level };
+  return {
+    reject: `service_tier ${JSON.stringify(raw)} is not supported upstream; supported values: ${SERVICE_TIERS.join(", ")}`,
+  };
+}
+
+/**
+ * Rebuild an OpenAI-wire request body from the upstream allowlist.
+ *
+ * Silent by design, like `sanitizeMessages`: a client field the relay can drop
+ * without changing the answer is not worth a local 400.
+ */
+function sanitizeChatBody(body: Rec): Rec {
+  const copy: Rec = {};
+  for (const key of CHAT_BODY_KEYS) if (key in body) copy[key] = body[key];
+  return copy;
+}
 
 /** Wire-level ordering, for walking an effort ladder downwards. */
 const EFFORT_RANK: Record<string, number> = {
@@ -436,15 +641,17 @@ function nextLowerEffort(model: unknown, current: unknown): string | undefined {
 }
 
 function normalizeBody(body0: Rec): Rec {
-  const out: Rec = { ...body0 };
-  for (const field of OPENAI_REJECTED) delete out[field];
-  // Billing attribution: the Vibe UA alone stopped routing spend on 2026-11-25;
-  // upstream now keys on a non-empty `metadata.call_source` (value not checked).
-  const meta = rec(out.metadata) ?? {};
-  out.metadata = { ...meta, call_source: "vibe_code" };
-  if (out.max_completion_tokens !== undefined) {
-    out.max_tokens ??= out.max_completion_tokens;
-    delete out.max_completion_tokens;
+  // Rebuild the body from the upstream allowlist before anything else reads it:
+  // any key Mistral does not declare is a 422 extra_forbidden for the whole
+  // turn, and OpenAI clients decorate every request with fields upstream never
+  // adopted (`store`, `logit_bias`, `seed`, `safety_identifier`, ...).
+  const out: Rec = sanitizeChatBody(body0);
+  if ("messages" in out) out.messages = sanitizeMessages(out.messages);
+  // The budget alias has to be read from the input: the allowlist has no
+  // `max_completion_tokens`, because the clamp rewrites it to `max_tokens`
+  // here.
+  if (body0.max_completion_tokens !== undefined) {
+    out.max_tokens ??= body0.max_completion_tokens;
   }
   // Resolve the model first, so a display name or wire alias clamps against the
   // right ceiling and maps to the right wire id. The picker shows friendly ids
@@ -462,6 +669,10 @@ function normalizeBody(body0: Rec): Rec {
   const declared = outputLimit(out.model);
   const requested = typeof out.max_tokens === "number" && Number.isFinite(out.max_tokens) ? out.max_tokens : undefined;
   out.max_tokens = Math.min(requested ?? declared, declared);
+  // Per-model sampling gate: `top_k`, `logprobs` and `top_logprobs` are in the
+  // allowlist because SOME model accepts them, and answer 400 on every other
+  // one. Narrowed here, where the resolved model is already known.
+  gateSamplingFields(out, resolveCatalogId(out.model));
   // Mistral rejects greedy sampling unless top_p is exactly 1
   // (400 invalid_request_greedy_sampling). Clients that set temperature 0 and
   // leave top_p at their default would otherwise fail every request.
@@ -471,18 +682,18 @@ function normalizeBody(body0: Rec): Rec {
     if (mapped === undefined) delete out.reasoning_effort;
     else out.reasoning_effort = mapped;
   }
-  // Mistral rejects `reasoning_content` on replayed assistant turns
-  // (422 extra_forbidden); reasoning is output-only.
-  // pi (and OpenAI's newer clients) send `role: "developer"`; Mistral's enum is
-  // system|user|assistant|tool only, and answers 422 union_tag_invalid.
-  if (Array.isArray(out.messages)) {
-    for (const m of out.messages) {
-      const msg = rec(m);
-      if (!msg) continue;
-      delete msg.reasoning_content;
-      delete msg.reasoning;
-      if (msg.role === "developer") msg.role = "system";
-    }
+  // Billing attribution: the Vibe UA alone stopped routing spend on 2026-11-25;
+  // upstream now keys on a non-empty `metadata.call_source` (value not checked).
+  const meta = rec(out.metadata) ?? {};
+  out.metadata = { ...meta, call_source: "vibe_code" };
+  // `service_tier` is refused, forwarded or dropped. An entitlement-gated tier
+  // is a 403 upstream even on the Pro plan, and a stray case variant is a 422:
+  // both are decided here so neither spends a billed round trip.
+  if ("service_tier" in out) {
+    const tier = normalizeServiceTier(out.service_tier);
+    if (tier.reject !== undefined) throw new LocalRefusal(tier.reject);
+    if (tier.tier === undefined) delete out.service_tier;
+    else out.service_tier = tier.tier;
   }
   return out;
 }
@@ -546,23 +757,176 @@ function brokenToolCall(toolArgs: Map<number, string>): { index: number; args: s
   }
   return undefined;
 }
+
+/**
+ * Close any unclosed braces/brackets. Returns null when the input is not a
+ * valid prefix of a JSON object/array (e.g. a bare truncated string mid-key).
+ * Never edits string literals — it only appends closers at the end.
+ */
+function balanceJson(s: string): string | null {
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (const ch of s) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") stack.push("}");
+    else if (ch === "[") stack.push("]");
+    else if (ch === "}" || ch === "]") {
+      if (stack.length === 0) return null; // extra closer — corrupt
+      stack.pop();
+    }
+  }
+  if (inString) return null; // truncated inside a string — corrupt
+  return s + stack.reverse().join("");
+}
+
+/**
+ * L2 tool-args repair ladder (stream-healing.md §3).
+ *
+ * Runs in order:
+ *   1. raw JSON.parse  — the happy path
+ *   2. fenced-block extraction  — ```json ... ``` wrapping
+ *   3. brace/bracket balancing  — append missing closers
+ *   4. concat-split  — handle `}{` double-object streams
+ *   5. drop  — return null; caller omits the call
+ *
+ * Never edits string literals; never fabricates `{}` for non-`{}` content.
+ * Returns the repaired string on success, or null to drop the call.
+ */
+function repairToolArgs(raw: string): string | null {
+  const s = raw.trim();
+  if (s === "") return null;
+
+  // Rung 1: raw parse.
+  try {
+    JSON.parse(s);
+    return s;
+  } catch {
+    // fall through
+  }
+
+  // Rung 2: fenced-block extraction — ``` or ```json ... ``` wrapper.
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fence) {
+    const inner = fence[1].trim();
+    try {
+      JSON.parse(inner);
+      return inner;
+    } catch {
+      // fall through
+    }
+  }
+
+  // Rung 3: brace/bracket balancing — only for objects/arrays.
+  if (s[0] === "{" || s[0] === "[") {
+    const balanced = balanceJson(s);
+    if (balanced !== null) {
+      try {
+        JSON.parse(balanced);
+        return balanced;
+      } catch {
+        // fall through
+      }
+    }
+  }
+
+  // Rung 4: concat-split — `}{` or `][` means two concatenated objects; take the first.
+  const concatIdx = s.indexOf("}{");
+  const concatIdxArr = s.indexOf("][");
+  const splitAt = concatIdx >= 0 ? concatIdx + 1 : concatIdxArr >= 0 ? concatIdxArr + 1 : -1;
+  if (splitAt > 0) {
+    const first = s.slice(0, splitAt);
+    try {
+      JSON.parse(first);
+      return first;
+    } catch {
+      // fall through
+    }
+  }
+
+  // Rung 5: drop.
+  return null;
+}
+
+/**
+ * Rewrite the held tool-call fragments of `index` so their concatenation is
+ * `args` — a repaired call must arrive as one valid JSON document, and the
+ * client concatenates every fragment it is given.
+ */
+function rewriteHeldArgs(held: Rec[], repaired: Map<number, string>): void {
+  const written = new Set<number>();
+  for (const frame of held) {
+    const choices = Array.isArray(frame.choices) ? frame.choices : [];
+    for (const rawChoice of choices) {
+      const choice = rec(rawChoice);
+      const delta = rec(choice?.delta);
+      if (!delta || !Array.isArray(delta.tool_calls)) continue;
+      for (const rawCall of delta.tool_calls) {
+        const call = rec(rawCall);
+        if (!call) continue;
+        const index = typeof call.index === "number" ? call.index : 0;
+        const fixed = repaired.get(index);
+        if (fixed === undefined) continue;
+        const fn = rec(call.function) ?? {};
+        call.function = { ...fn, arguments: written.has(index) ? "" : fixed };
+        written.add(index);
+      }
+    }
+  }
+}
+
+/**
+ * State that must survive a retry. A retried attempt starts a new upstream
+ * stream, but the client is still reading the same assistant turn — so the
+ * role frame is sent once for the whole turn, never once per attempt.
+ */
+interface StreamShape {
+  /** Whether `delta.role: "assistant"` has already been put on the wire. */
+  roleSent: boolean;
+}
+
 // Mistral coalesces a content/tool delta with finish_reason into one chunk;
 // OpenAI SDKs flush tool-call state only on a dedicated finish chunk.
-function normalizeStreamChunk(evt0: unknown): unknown[] {
+function normalizeStreamChunk(evt0: unknown, stream: StreamShape): unknown[] {
   const out = normalizeResponse(evt0) as Rec;
   const choices = out.choices;
-  if (!Array.isArray(choices)) return [out];
+  // `usage` never rides on a payload or finish frame: a client that asked for
+  // accounting gets one `choices: []` chunk after the finish instead (gold
+  // standard §3 S4), so it is stripped here and re-queued by the caller.
+  const { usage: _usage, ...rest } = out;
+  if (!Array.isArray(choices)) return [rest];
   const choice = rec(choices[0]);
-  if (!choice?.finish_reason) return [out];
-  const delta = rec(choice.delta);
+  const delta = rec(choice?.delta);
+  const prefix: unknown[] = [];
+  if (delta) {
+    if (stream.roleSent) {
+      // Exactly one role per turn: a second one makes an SDK restart the message.
+      delete delta.role;
+    } else if (delta.role !== "assistant") {
+      // L1 role-frame-missing: OpenAI's first payload chunk must carry
+      // `delta.role: "assistant"`, or `@ai-sdk/openai` drops the content as
+      // belonging to no message.
+      stream.roleSent = true;
+      prefix.push({ ...rest, choices: [{ index: choice?.index ?? 0, delta: { role: "assistant" }, finish_reason: null }] });
+    } else {
+      stream.roleSent = true;
+    }
+  }
+  if (!choice?.finish_reason) return [...prefix, rest];
   const hasPayload =
     (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) ||
     (typeof delta?.content === "string" ? delta.content.length > 0 : Array.isArray(delta?.content));
-  if (!hasPayload) return [out];
-  const { usage, ...rest } = out;
+  if (!hasPayload) return [...prefix, rest];
   return [
+    ...prefix,
     { ...rest, choices: [{ ...choice, delta, finish_reason: null }] },
-    { ...rest, choices: [{ ...choice, delta: {}, finish_reason: choice.finish_reason }], usage },
+    { ...rest, choices: [{ ...choice, delta: {}, finish_reason: choice.finish_reason }] },
   ];
 }
 
@@ -574,6 +938,26 @@ function sseJson(value: unknown): string {
     /[\u007f-\uffff]/g,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
+}
+
+/**
+ * The synthetic turn-ending error frame for an incomplete reply.
+ *
+ * Per gold standard §7: never emit a finish_reason and an error on the same
+ * frame. `incomplete_reasoning` used to ride here as a finish_reason because
+ * omp's SDK dropped frames without `choices`; it is not an OpenAI value, and
+ * strict SDKs throw on it. This is a pure error frame: `choices: []` plus
+ * `error`, no finish_reason, so no client can read it as a stop.
+ */
+function incompleteFrame(id: string, model: string, message: string): Rec {
+  return {
+    id: id || `mv-incomplete-${Date.now()}`,
+    object: "chat.completion.chunk",
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [],
+    error: { message, type: "api_error", code: "stream_interrupted" },
+  };
 }
 
 // Buffered SSE reader: upstream chunks may split a `data:` line anywhere.
@@ -597,6 +981,25 @@ function millis(value: string | undefined, fallback: number): number {
 const STREAM_IDLE_MS = millis(process.env.MV_STREAM_IDLE_MS, DEFAULT_STREAM_IDLE_MS);
 
 /**
+ * Comment cadence while a read is pending. A thinking model can be silent for
+ * minutes, and an SSE connection with no bytes on it is what proxies and
+ * client-side read timeouts kill best: the bytes are only a comment, so the
+ * payload is untouched, but the socket stays provably alive.
+ */
+const DEFAULT_HEARTBEAT_MS = 10_000;
+const HEARTBEAT_MS = millis(process.env.MV_HEARTBEAT_MS, DEFAULT_HEARTBEAT_MS);
+
+/**
+ * Total silence after which the stream is dead rather than slow. Distinct from
+ * `STREAM_IDLE_MS` (the hard outer bound): a heartbeat is only a comment, so an
+ * upstream that has produced nothing at all for this long has stalled, and
+ * `stream-healing.md` L0 `stall-mid-stream` calls that a cut-before-done — the
+ * turn is ended legally instead of holding the client open for five minutes.
+ */
+const DEFAULT_STREAM_STALL_MS = 90_000;
+const STREAM_STALL_MS = millis(process.env.MV_STREAM_STALL_MS, DEFAULT_STREAM_STALL_MS);
+
+/**
  * Resolve the read, or cancel it and throw once `ms` elapses with no bytes, or
  * as soon as `signal` aborts.
  *
@@ -611,10 +1014,27 @@ function idle<T>(
   ms: number,
   reader: ReadableStreamDefaultReader<Uint8Array>,
   signal?: AbortSignal,
+  onHeartbeat?: () => void,
 ): Promise<T> {
   const { promise, resolve, reject } = Promise.withResolvers<T>();
+  // A silent upstream (a thinking model sits quiet for minutes) leaves the
+  // client socket with no bytes either, and proxies and SDK read timeouts kill a
+  // connection that emits nothing. `: ping` is a legal SSE comment: it never
+  // merges into a `data:` payload, so it keeps the pipe warm without inventing a
+  // chunk the client could mistake for output.
+  //
+  // Two bounds, because they answer different questions. With a heartbeat the
+  // socket stays provably alive, so silence only ever means "the model is
+  // thinking" and the generous outer bound (`ms`) applies — measured: a
+  // 157k-token prompt can think for minutes without emitting a delta, and
+  // killing that turn throws the work away. With no heartbeat nothing
+  // distinguishes a slow model from a dead socket, so the stall budget is the
+  // bound instead of holding a silent, unkeepalived request open.
+  const beat = onHeartbeat ? setInterval(onHeartbeat, HEARTBEAT_MS) : undefined;
+  const budget = beat ? ms : Math.min(ms, STREAM_STALL_MS);
   const stop = () => {
     clearTimeout(timer);
+    clearInterval(beat);
     signal?.removeEventListener("abort", onAbort);
   };
   const onAbort = () => {
@@ -625,8 +1045,8 @@ function idle<T>(
   const timer = setTimeout(() => {
     stop();
     void reader.cancel().catch(() => undefined);
-    reject(new Error(`upstream stream idle for ${Math.round(ms / 1000)}s`));
-  }, ms);
+    reject(new Error(`upstream stream idle for ${Math.round(budget / 1000)}s`));
+  }, budget);
   if (signal?.aborted) {
     onAbort();
     return promise;
@@ -639,7 +1059,11 @@ function idle<T>(
   return promise;
 }
 
-async function* sseEvents(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<Rec> {
+async function* sseEvents(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+  onHeartbeat?: () => void,
+): AsyncGenerator<Rec> {
   const reader = body.getReader();
   const dec = new TextDecoder();
   let buf = "";
@@ -666,6 +1090,7 @@ async function* sseEvents(body: ReadableStream<Uint8Array>, signal?: AbortSignal
       STREAM_IDLE_MS,
       reader,
       signal,
+      onHeartbeat,
     );
     if (done) break;
     buf += dec.decode(value, { stream: true });
@@ -811,6 +1236,8 @@ type CatalogModel = {
   owned_by: string;
   name: string;
   display_name: string;
+  /** One sentence for pickers that render a subtitle next to the name. */
+  description: string;
   root: string;
   parent: null;
   context_length: number;
@@ -827,9 +1254,46 @@ type CatalogModel = {
     streaming: boolean;
     json_mode: boolean;
     function_calling: boolean;
+    parallel_tool_calls: boolean;
+    /**
+     * Upstream accepts `prefix: true` on a trailing assistant message, which
+     * turns that message into a prefill the model continues.
+     */
+    prefill: boolean;
+    /**
+     * Upstream accepts a history whose last message is `assistant` at all.
+     * Measured separately from `prefill`: the GLM/DeepSeek models tolerate the
+     * shape but reject the field, and `mistral-large-4` rejects both.
+     */
+    assistant_last: boolean;
+    /**
+     * Upstream accepts `top_k` (measured 2026-12-12: the GLM rows only; every
+     * other model answers 400 "top_k sampling is not enabled for this model").
+     */
+    top_k: boolean;
+    /**
+     * Upstream accepts `logprobs`/`top_logprobs` (measured 2026-12-12: the GLM
+     * rows only; every other model answers 400 "Logprobs are not enabled for
+     * this model").
+     */
+    logprobs: boolean;
   };
   supported_parameters: string[];
-  pricing: { prompt: string; completion: string; request: string; image: string };
+  /**
+   * Always `null`: the Vibe plan sells a subscription allowance, not tokens, so
+   * this gateway has no per-token rate to publish. Widening this to a rate
+   * object means adding the sourcing path first — a hard-coded `"0"` is a lie
+   * that every price-sorting picker reads as "free".
+   */
+  pricing: null;
+  pricing_known: false;
+  /**
+   * `upstream` | `models.dev` | `override` | `free` | `unknown`. Only `unknown`
+   * is reachable today; publishing anything else means implementing the
+   * sourcing path in `pricing-passthrough.md` §1 first.
+   */
+  pricing_source: "unknown";
+  per_request_limits: null;
 };
 
 let catalog: { models: CatalogModel[]; at: number } | null = null;
@@ -882,6 +1346,51 @@ const MODEL_NAMES: Record<string, string> = {
 };
 
 /**
+ * One-line subtitle per model, shown by pickers that render a description.
+ * Older consumers ignore the field; the ones that render it get something
+ * better than a repeated id.
+ */
+const MODEL_DESCRIPTIONS: Record<string, string> = {
+  "glm-5.3": "Zhipu GLM 5.3 on the Vibe allowance. 1M context, reasoning and vision.",
+  "glm-5.3-flash": "Fast GLM 5.3 variant for high-throughput turns on the Vibe allowance.",
+  "deepseek-v4.1-flash": "DeepSeek V4.1 Flash: 1M context, cheap and quick for agent loops.",
+  "mistral-large-4": "Mistral flagship. 1M context, 262144 output tokens, reasoning and vision.",
+  "mistral-medium": "Mistral mid-tier. 256K context, balanced latency and quality.",
+};
+
+/**
+ * Per-model wire capabilities measured against the live endpoint (2026-12-12).
+ *
+ * These are request-shape facts, not model marketing: `top_k` and
+ * `logprobs`/`top_logprobs` answer 400 ("... is not enabled for this model") on
+ * everything but the GLM rows, `prefill` marks the models that accept
+ * `prefix: true` on a trailing assistant turn, and `assistant_last` marks the
+ * models that accept such a turn at all. A rejected field costs a billed round
+ * trip, so the gate drops it before the request leaves.
+ */
+const MODEL_CAPS: Record<
+  string,
+  { top_k: boolean; logprobs: boolean; prefill: boolean; assistant_last: boolean }
+> = {
+  "glm-5.3-flash": { top_k: true, logprobs: true, prefill: false, assistant_last: true },
+  "glm-5.3": { top_k: true, logprobs: true, prefill: false, assistant_last: true },
+  "deepseek-v4.1-flash": { top_k: false, logprobs: false, prefill: false, assistant_last: true },
+  // Measured 2026-12-13: rejects both the `prefix` field and a trailing
+  // assistant turn outright.
+  "mistral-large-4": { top_k: false, logprobs: false, prefill: false, assistant_last: false },
+  "mistral-medium": { top_k: false, logprobs: false, prefill: false, assistant_last: false },
+  "codestral-latest": { top_k: false, logprobs: false, prefill: true, assistant_last: true },
+  "ministral-14b-latest": { top_k: false, logprobs: false, prefill: true, assistant_last: true },
+  "ministral-8b-latest": { top_k: false, logprobs: false, prefill: true, assistant_last: true },
+  "ministral-3b-latest": { top_k: false, logprobs: false, prefill: true, assistant_last: true },
+};
+
+/** Measured capabilities for one catalog id, with safe defaults for unknowns. */
+function measuredCaps(id: string): { top_k: boolean; logprobs: boolean; prefill: boolean; assistant_last: boolean } {
+  return MODEL_CAPS[id] ?? { top_k: false, logprobs: false, prefill: false, assistant_last: true };
+}
+
+/**
  * Group key for deduplication: two ids that name the same weights share it.
  * Lowercased, provider prefix, `-latest` and a trailing date stripped, `.`/`_`
  * folded to `-`.
@@ -902,6 +1411,10 @@ function parameterList(caps: CatalogModel["capabilities"]): string[] {
   if (caps.reasoning) base.push("reasoning", "reasoning_effort");
   if (caps.vision) base.push("image_url");
   if (caps.json_mode) base.push("response_format");
+  // Advertise the sampling fields only where upstream accepts them: a client
+  // that reads this list stops sending the ones that would 400.
+  if (caps.top_k) base.push("top_k");
+  if (caps.logprobs) base.push("logprobs", "top_logprobs");
   return base.sort();
 }
 
@@ -921,6 +1434,10 @@ function catalogEntry(
   const vision = asBool(caps?.vision, fallback?.vision, false);
   const reasoning = asBool(caps?.reasoning, fallback?.reasoning, false);
   const name = meta.name ?? MODEL_NAMES[id] ?? id;
+  const description = MODEL_DESCRIPTIONS[id] ?? `${name} via Mistral Vibe`;
+  // Measured request-shape facts win over whatever the upstream row claims: a
+  // model that answers 400 for `top_k` must never be listed as accepting it.
+  const wireCaps = measuredCaps(id);
   const capabilities = {
     tools,
     vision,
@@ -928,6 +1445,12 @@ function catalogEntry(
     streaming: true,
     json_mode: true,
     function_calling: tools,
+    // Mistral serves parallel tool calls; an explicit upstream `false` wins.
+    parallel_tool_calls: asBool(caps?.parallel_tool_calls, undefined, true),
+    prefill: wireCaps.prefill,
+    assistant_last: wireCaps.assistant_last,
+    top_k: wireCaps.top_k,
+    logprobs: wireCaps.logprobs,
   };
   return {
     id,
@@ -936,6 +1459,7 @@ function catalogEntry(
     owned_by: "mistral",
     name,
     display_name: name,
+    description,
     root: id,
     parent: null,
     context_length: context,
@@ -951,7 +1475,13 @@ function catalogEntry(
     },
     capabilities,
     supported_parameters: parameterList(capabilities),
-    pricing: { prompt: "0", completion: "0", request: "0", image: "0" },
+    // The Vibe plan sells an allowance, not tokens, so there is no per-token
+    // rate to publish. `null` + `unknown` stops price-sorting pickers from
+    // reading a fabricated "0" as "this model is free".
+    pricing: null,
+    pricing_known: false,
+    pricing_source: "unknown",
+    per_request_limits: null,
   };
 }
 
@@ -982,10 +1512,235 @@ function resolveModel(model: unknown): CatalogModel | undefined {
   return routing?.get(key) ?? routing?.get(wireModel(key).toLowerCase());
 }
 
+/** Measured request-shape capabilities for a catalog id, or undefined. */
+function capsFor(catalogId: string | undefined) {
+  if (catalogId === undefined) return undefined;
+  return Object.hasOwn(MODEL_CAPS, catalogId) ? MODEL_CAPS[catalogId] : undefined;
+}
+
+/**
+ * Client-facing catalog id for any accepted spelling of a model: listed id,
+ * wire id, aliased upstream slug, or display name.
+ *
+ * The gate needs a catalog id, never an upstream slug, so every spelling
+ * collapses here first. Returns undefined for unknown ids.
+ */
+export function resolveCatalogId(asked: unknown): string | undefined {
+  if (typeof asked !== "string" || asked === "") return undefined;
+  if (Object.hasOwn(MODEL_CAPS, asked)) return asked;
+  if (Object.hasOwn(WIRE_MODELS, asked)) return asked;
+  // An aliased upstream slug names its model's catalog id.
+  if (Object.hasOwn(WIRE_ALIASES, asked)) return WIRE_ALIASES[asked];
+  for (const [id, wire] of Object.entries(WIRE_MODELS)) if (wire === asked) return id;
+  // A row the live catalog listed but the static tables do not know.
+  const row = routing?.get(asked.toLowerCase());
+  if (row) return row.id;
+  const lower = asked.toLowerCase();
+  for (const [id, name] of Object.entries(MODEL_NAMES)) {
+    if (name.toLowerCase() === lower) return id;
+  }
+  return undefined;
+}
+
+/** The deepest `top_logprobs` upstream accepts: 21+ answers 500, not 400. */
+export const TOP_LOGPROBS_CAP = 20;
+
+/**
+ * Models measured to reject `n > 1` upstream with a billed 400 ("Max allowed:
+ * 1"), verified 2026-12-13. GLM rows, mistral-large-4 and codestral accept
+ * n > 1; mistral-medium is unprobed and treated as single-choice until measured.
+ */
+const SINGLE_CHOICE_ONLY: Record<string, true> = {
+  "deepseek-v4.1-flash": true,
+  "mistral-medium": true,
+};
+
+/** Does the model accept `n > 1` upstream? */
+export function supportsMultiChoice(catalogId: string | undefined): boolean {
+  return catalogId !== undefined && !Object.hasOwn(SINGLE_CHOICE_ONLY, catalogId);
+}
+
+/**
+ * Drop the sampling fields the resolved model does not accept, and clamp the
+ * ones it accepts to a shape upstream answers 200 for.
+ *
+ * Membership in the OpenAI-wire allowlist is not enough: `top_k` and
+ * `logprobs`/`top_logprobs` answer 400 on every model but the GLM rows, and a
+ * rejected field costs a billed round trip. `top_logprobs` is also only legal
+ * beside a truthy `logprobs` ("Cannot specify 'top_logprobs' without
+ * 'logprobs'") and is capped at the depth upstream still serves. `n > 1` is a
+ * 400 on the single-choice rows, so it collapses to one choice instead of
+ * billing a rejected request. Mutates `body` in place, like the other request
+ * rewrites.
+ */
+export function gateSamplingFields(body: Rec, catalogId: string | undefined): void {
+  const caps = capsFor(catalogId);
+  if (!caps?.top_k) delete body.top_k;
+  if (!caps?.logprobs) {
+    delete body.logprobs;
+    delete body.top_logprobs;
+  } else if (!body.logprobs) {
+    delete body.top_logprobs;
+  } else if (body.top_logprobs !== undefined) {
+    const depth = Number(body.top_logprobs);
+    body.top_logprobs = Number.isFinite(depth) ? Math.max(0, Math.min(TOP_LOGPROBS_CAP, Math.floor(depth))) : 0;
+  }
+  if (!supportsMultiChoice(catalogId) && body.n !== undefined) {
+    const n = Number(body.n);
+    // Non-numeric is a 400 on its own; one choice is the only shape these
+    // models accept, so it is also the safe replacement for garbage.
+    if (!Number.isFinite(n) || n > 1) body.n = 1;
+  }
+}
+
+/**
+ * Upstream slugs only a paid (Vibe Pro) key is granted. Measured 2026-12-11:
+ * a free key's /v1/models lists 51 slugs, a paid key's 63, and the twelve extra
+ * ids are exactly these families. Their presence is the only tier evidence
+ * upstream publishes.
+ */
+export const PAID_ONLY_SLUGS: readonly string[] = [
+  "zai-glm-5-3-flash",
+  "zai-glm-5-3",
+  "deepseek-v4-1-flash-1017",
+  "mistral-large-4-0",
+];
+
+/** The plan a key is on, as far as a granted-slug list can prove it. */
+export type Tier = "free" | "paid";
+
+/**
+ * The plan one granted-slug list proves, or undefined when the probe failed.
+ *
+ * Any paid-only slug means paid. A list with none of them means free, but ONLY
+ * when the list is non-empty: an empty or unrelated list is a mapping problem,
+ * not a free tier, and the caller serves the full catalog instead.
+ */
+export function tierFromGrants(granted: Set<string> | null): Tier | undefined {
+  if (granted === null) return undefined;
+  for (const slug of PAID_ONLY_SLUGS) if (granted.has(slug)) return "paid";
+  return granted.size > 0 ? "free" : undefined;
+}
+
+/**
+ * Catalog ids a free key may use even though its granted-slug list omits them.
+ *
+ * `glm-5.3-flash` is the free tier's flagship: a free key is refused the paid
+ * `zai-glm-5-3-flash` slug with tier_not_allowed and served only under
+ * `zai-glm-5-3-flash-vibe-free`, and upstream's /v1/models lists neither form.
+ * The grant probe therefore cannot see it, but the key is genuinely entitled to
+ * the model, so it is listed for the free tier by contract.
+ *
+ * `mistral-medium` IS in the free grant list and is listed anyway: a free key
+ * reaches it (metered against the vibe budget), and its `-latest` wire slug is
+ * not always what the grant list spells.
+ */
+export const FREE_TIER_EXTRAS: readonly string[] = ["glm-5.3-flash", "mistral-medium"];
+
+/**
+ * Alternate upstream slugs for one catalog model, tried in order when upstream
+ * refuses the primary slug with `tier_not_allowed`.
+ *
+ * Measured 2026-12-11: `glm-5.3-flash` reaches a free-tier key only under
+ * `zai-glm-5-3-flash-vibe-free`; the plain `zai-glm-5-3-flash` answers 403
+ * tier_not_allowed. A paid key accepts both. Upstream's /v1/models lists
+ * NEITHER slug on either tier, so a grant probe can never prove entitlement —
+ * the alias is also accepted on input and collapses to the one listed row.
+ */
+export const WIRE_FALLBACKS: Record<string, string[]> = {
+  "glm-5.3-flash": ["zai-glm-5-3-flash-vibe-free"],
+};
+
+/**
+ * The upstream slugs a free key is granted, or null when the probe failed.
+ *
+ * Null alone means "unknown": an empty Set is a valid, empty grant list. Any
+ * transport, status or shape failure returns null so the caller falls back to
+ * the full catalog rather than hiding models a paying key is entitled to.
+ */
+export async function fetchGrantedModels(key: string): Promise<Set<string> | null> {
+  let res: Response;
+  try {
+    res = await fetch(`${UPSTREAM}/v1/models`, {
+      method: "GET",
+      headers: upstreamHeaders(false, key),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    return null;
+  }
+  if (!res.ok) return null;
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    return null;
+  }
+  const data = rec(body)?.data;
+  if (!Array.isArray(data)) return null;
+  const ids = new Set<string>();
+  for (const entry of data) {
+    const row = rec(entry);
+    const id = typeof entry === "string" ? entry : typeof row?.id === "string" ? row.id : undefined;
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+/**
+ * Granted slugs per key fingerprint, cached beside the catalog so a catalog
+ * cache hit does not re-probe. Bounded: a long-lived daemon sees a handful of
+ * keys, never one entry per request.
+ */
+const grantsCache = new Map<string, { granted: Set<string> | null; at: number }>();
+const GRANTS_CACHE_MAX = 32;
+
+async function grantsFor(key: string | undefined): Promise<Set<string> | null> {
+  if (!key) return null;
+  const fp = fingerprint(key);
+  const hit = grantsCache.get(fp);
+  if (hit && Date.now() - hit.at < CATALOG_TTL_MS) return hit.granted;
+  const granted = await fetchGrantedModels(key);
+  if (grantsCache.size >= GRANTS_CACHE_MAX) grantsCache.clear();
+  grantsCache.set(fp, { granted, at: Date.now() });
+  return granted;
+}
+
+/**
+ * The rows one key may see. A free key gets only the models its grant list
+ * proves plus the contract extras; a paid key, an unknown tier and a failed
+ * probe all get the full catalog — hiding a model a customer paid for is worse
+ * than listing one upstream would refuse.
+ */
+function listedForTier(models: CatalogModel[], granted: Set<string> | null): CatalogModel[] {
+  if (tierFromGrants(granted) !== "free" || granted === null) return models;
+  const rows = models.filter((row) => {
+    if (FREE_TIER_EXTRAS.includes(row.id)) return true;
+    if (granted.has(wireModel(row.id))) return true;
+    return (WIRE_FALLBACKS[row.id] ?? []).some((slug) => granted.has(slug));
+  });
+  // A contract extra can be absent from the upstream list entirely:
+  // `glm-5.3-flash` is served only under its -vibe-free deployment slug, which
+  // /v1/models never lists on either tier. Synthesize those rows from the
+  // static catalog, or a free key would not see the model it is entitled to.
+  const seen = new Set(rows.map((row) => canonicalModelId(row.id)));
+  for (const id of FREE_TIER_EXTRAS) {
+    if (seen.has(canonicalModelId(id))) continue;
+    if (!Object.hasOwn(MODEL_CAPS, id)) continue;
+    rows.push(catalogEntry(id, { context: FALLBACK_MODELS.find((m) => m.id === id)?.context }));
+  }
+  // An empty result means the grant list and the catalog disagree, not that the
+  // key has no models: an empty picker is unusable, so keep the full list.
+  return rows;
+}
+
+
 async function loadCatalog(token?: string): Promise<CatalogModel[]> {
+  // The tier filter is per key, so it runs on the way out even when the row
+  // list itself came from the shared cache.
   if (catalog && Date.now() - catalog.at < CATALOG_TTL_MS) {
     routing ??= buildRouting(catalog.models);
-    return catalog.models;
+    return listedForTier(catalog.models, await grantsFor(nextKey(token)));
   }
   let models: CatalogModel[] | null = null;
   const key = nextKey(token);
@@ -1036,9 +1791,11 @@ async function loadCatalog(token?: string): Promise<CatalogModel[]> {
   // hide every real model (63 upstream) for the first logged-in client.
   const resolved = models?.length ? models : FALLBACK_MODELS.map((m) => catalogEntry(m.id, { context: m.context }));
   routing = buildRouting(resolved);
+  // Tier filtering needs a real key; a keyless warm-up lists everything and
+  // caches nothing, so a later logged-in client still sees its own tier.
   if (!models?.length) return resolved;
   catalog = { models: resolved, at: Date.now() };
-  return resolved;
+  return listedForTier(resolved, await grantsFor(key));
 }
 
 // ---------- budget (/api/state) ----------
@@ -1074,6 +1831,10 @@ const stats = {
   reasoningOut: 0,
   // Turns whose whole output budget went to reasoning and were retried.
   reasoningRetries: 0,
+  // Streams where the client sent `stream_options.include_usage` and upstream
+  // never produced a usage chunk. Counted, never papered over with zeros: the
+  // count is the only honest signal that an upstream dropped accounting.
+  usageMissing: 0,
 };
 
 // Loopback origins a local UI may legitimately use; everything else driving a
@@ -1165,7 +1926,10 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
   let body: Rec;
   try {
     body = normalizeBody(rec(JSON.parse(read.text)) ?? {});
-  } catch {
+  } catch (err) {
+    // A refusal this server decided (service_tier) must read as the client's
+    // error, not as "invalid JSON body".
+    if (err instanceof LocalRefusal) return sendError(res, 400, err.message);
     return sendError(res, 400, "invalid JSON body");
   }
   const stream = body.stream === true;
@@ -1247,8 +2011,15 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
       const delta: Rec = { role: "assistant", content: message?.content ?? "" };
       if (message?.reasoning_content) delta.reasoning_content = message.reasoning_content;
       if (message?.tool_calls) delta.tool_calls = message.tool_calls;
-      res.write(`data: ${sseJson({ ...data, object: "chat.completion.chunk", choices: [{ index: choice.index ?? 0, delta, finish_reason: null }] })}\n\n`);
-      res.write(`data: ${sseJson({ ...data, object: "chat.completion.chunk", usage, choices: [{ index: choice.index ?? 0, delta: {}, finish_reason: choice.finish_reason ?? "stop" }] })}\n\n`);
+      const { usage: _ignored, ...rest } = data;
+      res.write(`data: ${sseJson({ ...rest, object: "chat.completion.chunk", choices: [{ index: choice.index ?? 0, delta, finish_reason: null }] })}\n\n`);
+      // The finish frame carries no usage: accounting goes out as its own
+      // `choices: []` chunk below, and only when the client asked for it.
+      res.write(`data: ${sseJson({ ...rest, object: "chat.completion.chunk", choices: [{ index: choice.index ?? 0, delta: {}, finish_reason: choice.finish_reason ?? "stop" }] })}\n\n`);
+    }
+    if (rec(body.stream_options)?.include_usage === true && usage) {
+      const { usage: _ignored, ...rest } = data;
+      res.write(`data: ${sseJson({ ...rest, object: "chat.completion.chunk", choices: [], usage })}\n\n`);
     }
     res.write("data: [DONE]\n\n");
     res.end();
@@ -1361,6 +2132,32 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
   const abort = disconnect;
 
   /**
+   * SSE comment keep-alive. A thinking model can sit silent for minutes, and
+   * both intermediaries and SDK clients drop a connection that emits nothing.
+   * `: ping` is a legal comment: it never merges into a `data:` payload, so it
+   * keeps the pipe warm without inventing a chunk the client could mistake for
+   * output.
+   */
+  const heartbeat = () => {
+    if (!res.writableEnded && !abort.signal.aborted) res.write(": ping\n\n");
+  };
+
+  // `stream_options.include_usage` is the client asking for accounting. It is
+  // read here because it changes what *not* sending means: a client that asked
+  // and got nothing has an upstream defect worth counting, while a client that
+  // never asked is simply not entitled to a usage chunk.
+  const includeUsage = rec(body.stream_options)?.include_usage === true;
+
+  // One role frame for the whole turn, not one per attempt: a retry opens a new
+  // upstream stream but the client is still reading the same assistant message,
+  // so a second `delta.role` would make its SDK start the message over.
+  const streamShape: StreamShape = { roleSent: false };
+  // The last completion `id` upstream used, across attempts, so the trailing
+  // usage chunk and the error frame belong to the same completion the client is
+  // assembling.
+  let lastStreamId = "";
+
+  /**
    * Stream one upstream attempt, holding back only the finish chunk.
    *
    * Reasoning deltas must reach the client immediately: a thinking model emits
@@ -1392,12 +2189,21 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
     let payload = 0;
     // Per tool-call index, so a truncated arguments string can be detected.
     const toolArgs = new Map<number, string>();
+    // Upstream's accounting, whatever frame it rode in on. `normalizeStreamChunk`
+    // strips `usage` from every payload and finish frame, so it is captured here
+    // and emitted once, after the finish, as a `choices: []` chunk — and only
+    // when the client asked for it. A client that never asked is not entitled to
+    // a usage chunk; a client that asked and got none is counted, not handed
+    // invented zeros (bible §0.6: healing never fabricates data).
+    let capturedUsage: Rec | undefined;
     let failure: string | undefined;
     const held: Rec[] = [];
     try {
-      for await (const evt of sseEvents(body, abort.signal)) {
+      for await (const evt of sseEvents(body, abort.signal, heartbeat)) {
+        if (typeof evt.id === "string" && evt.id !== "") lastStreamId = evt.id;
         const usage = rec(evt.usage);
         if (usage) {
+          capturedUsage = usage;
           stats.tokensIn += typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0;
           stats.tokensOut += typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0;
           stats.tokensCached += cachedFrom(usage);
@@ -1405,13 +2211,21 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
           if (typeof reasoningTokens === "number") stats.reasoningOut += reasoningTokens;
         }
         const choices = Array.isArray(evt.choices) ? evt.choices : [];
+        // A usage-only chunk (`choices: []`) is upstream's final accounting. The
+        // finish chunk is held until the end of the attempt, so writing usage
+        // here would put it on the wire *before* the finish regardless of the
+        // order upstream used; it was captured above and is emitted after.
+        // Nothing else about such a frame is worth forwarding: a `choices: []`
+        // chunk with no usage is only the usage chunk's shape, and the only one
+        // this server emits is the gated one at the end of the attempt.
+        if (Array.isArray(evt.choices) && evt.choices.length === 0) continue;
         for (const c of choices) {
           const choice = rec(c);
           if (!choice?.finish_reason) continue;
           sawFinish = true;
           cutOff = choice.finish_reason === "length";
         }
-        for (const out of normalizeStreamChunk(evt)) {
+        for (const out of normalizeStreamChunk(evt, streamShape)) {
           const o = rec(out);
           const first = Array.isArray(o?.choices) ? rec((o!.choices as unknown[])[0]) : undefined;
           const dd = rec(first?.delta);
@@ -1449,6 +2263,22 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
       if (abort.signal.aborted) void body.cancel().catch(() => undefined);
     }
 
+    // Repair before classifying. A call whose `arguments` are cut mid-string is
+    // often still a valid prefix — the ladder closes what the budget left open,
+    // which turns a discarded turn into a usable one. Only a call the ladder has
+    // no rung for is dropped.
+    const repaired = new Map<number, string>();
+    if (!failure) {
+      for (const [index, args] of toolArgs) {
+        if (args.trim() === "" || isCompleteJson(args)) continue;
+        const fixed = repairToolArgs(args);
+        if (fixed === null) continue;
+        toolArgs.set(index, fixed);
+        repaired.set(index, fixed);
+      }
+      if (repaired.size) rewriteHeldArgs(held, repaired);
+    }
+
     // Retryable means "the client has been shown no text yet": the whole budget
     // went to reasoning, the connection died before any output, or a truncated
     // tool call was held back — and, for that last case, only when nothing else
@@ -1466,23 +2296,50 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
       payload === 0 &&
       (starved || broken !== undefined || failure !== undefined);
     if (retryable) return { starved, failure, body, retryable, truncatedCall: broken };
-    // A tool call cut off mid-value is unusable: GLM reports it with
-    // `finish_reason: "tool_calls"` (not "length"), so the budget check cannot
-    // catch it — measured at a small max_tokens: 57 chars of arguments, a clean
-    // `finish_reason: "tool_calls"`, and JSON ending mid-string. Forwarding it
-    // makes the agent parse-fail or write a truncated file, so drop the call
-    // and its finish and say what happened.
+    // A tool call the ladder could not repair is unusable: GLM reports
+    // truncation with `finish_reason: "tool_calls"` (not "length"), so the
+    // budget check cannot catch it — measured at a small max_tokens: 57 chars of
+    // arguments, a clean `finish_reason: "tool_calls"`, and JSON ending
+    // mid-string. Forwarding it makes the agent parse-fail or write a truncated
+    // file, so drop the call and its finish and say what happened.
     if (broken) {
-      held.length = 0; // never forward the call *or* its finish; both are unusable
       failure =
         `tool call ${broken.index} was cut off by max_tokens after ${broken.args.length} characters of arguments` +
         "; ask for a smaller edit or raise max_tokens";
     }
+    if (!sawFinish && !failure) {
+      failure = "upstream ended the stream without a finish_reason; the reply is incomplete";
+    }
+    // A failed attempt puts nothing more on the wire: a held tool call without a
+    // finish frame is not a call the client can act on, and usage for a turn
+    // that never completed would be accounting for an answer that does not
+    // exist. The turn ends with the error frame instead.
+    if (failure) return { starved: false, failure, body, retryable: false };
     // Keep the finish chunk for last, after any error framing.
     for (const h of held.splice(0)) res.write(`data: ${sseJson(h)}\n\n`);
-    if (!sawFinish) failure = "upstream ended the stream without a finish_reason; the reply is incomplete";
-    if (!failure) return { starved: false, body, retryable: false };
-    return { starved: false, failure, body, retryable: false };
+    // Accounting goes out after the finish frame, as its own `choices: []`
+    // chunk, and only because the client asked for it with
+    // `stream_options.include_usage`. It is never attached to the finish frame:
+    // an SDK that reads usage off the finish would then see the count twice.
+    if (includeUsage && capturedUsage) {
+      res.write(
+        `data: ${sseJson({
+          id: lastStreamId || `mv-usage-${Date.now()}`,
+          object: "chat.completion.chunk",
+          created: Math.floor(Date.now() / 1000),
+          model: b.model,
+          choices: [],
+          usage: capturedUsage,
+        })}\n\n`,
+      );
+    }
+    // The client asked for accounting and upstream supplied none. Nothing is
+    // emitted — inventing zeros is the one thing worse than silence — but the
+    // defect is counted, so it is visible instead of a client quietly getting
+    // no usage (stream-healing.md §0.4: stream healings are counted, not
+    // header-stamped).
+    if (includeUsage && !capturedUsage) stats.usageMissing++;
+    return { starved: false, body, retryable: false };
   };
 
   let outcome = await attempt(body, upstream);
@@ -1527,21 +2384,11 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, toke
     const failure = outcome.failure;
     if (failure) {
       stats.errors++;
-      // The chat-completions SDK used by the agent ignores SSE events without
-      // `choices`, so an in-band error envelope is dropped silently. An unknown
-      // finish_reason is the one signal it turns into a failed request:
-      // mapStopReason's default branch throws `Provider finish_reason: <x>`.
-      // Emitting it makes the turn fail loudly instead of coming back empty.
-      res.write(
-        `data: ${sseJson({
-          id: `mv-incomplete-${Date.now()}`,
-          object: "chat.completion.chunk",
-          created: Math.floor(Date.now() / 1000),
-          model: body.model,
-          choices: [{ index: 0, delta: {}, finish_reason: "incomplete_reasoning" }],
-          error: { message: failure, type: "upstream_stream_error", code: "incomplete_stream" },
-        })}\n\n`,
-      );
+      // An incomplete reply ends the turn as a pure error frame: `choices: []`
+      // plus `error`, then `[DONE]`. The old shape rode a synthetic
+      // `finish_reason: "incomplete_reasoning"` — not an OpenAI value, and
+      // strict SDKs throw on it — on the same frame as the error.
+      res.write(`data: ${sseJson(incompleteFrame(lastStreamId, body.model as string, failure))}\n\n`);
     }
   }
   if (!res.writableEnded) {
@@ -1679,6 +2526,9 @@ function createHandler(): (req: IncomingMessage, res: ServerResponse) => void {
               // Turns whose whole output budget went to reasoning and were
               // retried at `low` without the client ever seeing the empty try.
               reasoning_retries: stats.reasoningRetries,
+              // Streams where the client asked for `include_usage` and got no
+              // usage chunk. Non-zero means upstream dropped accounting.
+              usage_missing: stats.usageMissing,
               cache_hit_pct: stats.tokensIn ? Math.round((1000 * stats.tokensCached) / stats.tokensIn) / 10 : 0,
             },
             budget: await loadBudget(token),

@@ -60,11 +60,17 @@ Thinking levels are clamped per model (GLM and DeepSeek get their own maps, Mist
 rejects `low`, Mistral Large supports `high`), so no `--thinking` value gets a 422.
 
 `GET /v1/models` is the capability-negotiation channel, not a stub: every row carries
-`name`, `context_length`, `max_completion_tokens`, `architecture.input_modalities`,
-`capabilities.{tools,vision,reasoning}`, `supported_parameters` and string-valued
-`pricing`. `GET /v1/models/{id}` answers for one model and 404s with `model_not_found`
-otherwise. Wire ids (`mistral-large-4-0`) and display names (`Mistral Large 4 (Vibe)`)
-are routable on the chat endpoints but not listed, so pickers show one row per model.
+`name`, `description`, `context_length`, `max_completion_tokens`,
+`architecture.input_modalities`, `capabilities.{tools,vision,reasoning,parallel_tool_calls}`,
+`supported_parameters` and a truthfully-stamped `pricing`. `GET /v1/models/{id}` answers
+for one model and 404s with `model_not_found` otherwise. Wire ids (`mistral-large-4-0`)
+and display names (`Mistral Large 4 (Vibe)`) are routable on the chat endpoints but not
+listed, so pickers show one row per model.
+
+`pricing` is `null` on every row with `pricing_known: false` and
+`pricing_source: "unknown"`: the Vibe plan bills a subscription allowance, so there is no
+per-token rate to publish and no honest way to stamp a price. A `"0"` there would be read
+as "free" by every price-sorting picker.
 
 `max_tokens` (or `max_completion_tokens`) is clamped to the model's ceiling before the
 request leaves the process: a flat 32000 from an agent is served, 999999 becomes 262144 on

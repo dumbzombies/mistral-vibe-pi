@@ -423,6 +423,65 @@ describe("request hygiene mirrored from src/core.js", () => {
     expect(sent.prompt_cache_key).toBe("k1");
     expect(sent.store).toBeUndefined();
   });
+
+  test("the body is rebuilt from the allowlist, so an undeclared key never reaches upstream", async () => {
+    // Mistral validates against a strict Pydantic schema: any key it does not
+    // declare is a 422 extra_forbidden for the whole turn. A denylist cannot
+    // know the next field an OpenAI client invents, so the body is rebuilt.
+    await post({
+      model: "mistral-large-4-0",
+      messages: [{ role: "user", content: "x" }],
+      store: true,
+      logit_bias: { "1": -100 },
+      seed: 7,
+      safety_identifier: "user-abc",
+      max_completion_tokens: 50,
+    });
+    const sent = seen.at(-1)!.body;
+    for (const dropped of ["store", "logit_bias", "seed", "safety_identifier", "max_completion_tokens"]) {
+      expect(sent[dropped]).toBeUndefined();
+    }
+    expect(sent.max_tokens).toBe(50); // the alias survives as max_tokens
+    expect(Object.keys(sent).sort()).toEqual(["max_tokens", "messages", "metadata", "model"]);
+  });
+
+  test("a message keeps only its per-role keys", async () => {
+    // `reasoning_content` is what the plugin itself emits on completions and
+    // clients replay; `name`/`audio`/`refusal`/`function_call` are decorated
+    // keys upstream never declared. `tool_calls`/`tool_call_id` must survive.
+    await post({
+      model: "mistral-large-4-0",
+      messages: [
+        { role: "system", name: "helper", content: "be terse" },
+        { role: "assistant", content: "hi", reasoning_content: "stale", reasoning: "stale", tool_calls: [] },
+        { role: "tool", content: "42", tool_call_id: "c1", name: "calc" },
+        { role: "user", name: "bob", refusal: "no", audio: {}, content: "go" },
+      ],
+    });
+    const messages = seen.at(-1)!.body.messages as Record<string, unknown>[];
+    expect(messages[0]).toEqual({ role: "system", content: "be terse" });
+    expect(messages[1]).toEqual({ role: "assistant", content: "hi", tool_calls: [] });
+    expect(messages[2]).toEqual({ role: "tool", content: "42", tool_call_id: "c1" });
+    expect(messages[3]).toEqual({ role: "user", content: "go" });
+  });
+
+  test("service_tier: forwarded, dropped, or refused locally — never a billed round trip", async () => {
+    const s0 = seen.length;
+    await post({ model: "mistral-large-4-0", messages: [{ role: "user", content: "x" }], service_tier: "standard_only" });
+    expect(seen.at(s0)?.body.service_tier).toBe("standard_only");
+    await post({ model: "mistral-large-4-0", messages: [{ role: "user", content: "x" }], service_tier: "default" });
+    expect(seen.at(s0 + 1)?.body.service_tier).toBeUndefined();
+    // Measured: every probed plan answers 403 priority_service_tier_not_entitled
+    // (code 1919), which reads like a dead key. Refused here instead.
+    const before = seen.length;
+    for (const tier of ["priority", "fast", "flex", "junk"]) {
+      const r = await post({ model: "mistral-large-4-0", messages: [{ role: "user", content: "x" }], service_tier: tier });
+      expect(r.status).toBe(400);
+      const j = (await r.json()) as { error: { message: string } };
+      expect(j.error.message).toContain("service_tier");
+    }
+    expect(seen.length).toBe(before); // nothing left the process
+  });
 });
 
 describe("bug hunt: input handling", () => {
@@ -839,11 +898,13 @@ describe("bug hunt: silent stream truncation", () => {
       ),
     );
     expect(raw).toContain("part one");
-    // omp's SDK drops chunks without `choices`, so the failure must ride on an
-    // unknown finish_reason: mapStopReason throws `Provider finish_reason: <x>`.
-    const finish = parse(raw).find((e) => e.choices?.[0]?.finish_reason === "incomplete_reasoning");
-    expect(finish).toBeDefined();
-    expect(errorEvent(raw).error.code).toBe("incomplete_stream");
+    // The failure is a pure error frame — `choices: []` plus `error`, no
+    // finish_reason: `incomplete_reasoning` is not an OpenAI value and strict
+    // SDKs throw on it, so it must never appear on the wire.
+    const err = errorEvent(raw);
+    expect(err.error.code).toBe("stream_interrupted");
+    expect(err.choices).toEqual([]);
+    expect(raw).not.toContain("incomplete_reasoning");
   });
 
   test("a mid-stream transport fault is reported, not swallowed", async () => {
@@ -859,7 +920,8 @@ describe("bug hunt: silent stream truncation", () => {
       ),
     );
     expect(raw).toContain("partial text");
-    expect(parse(raw).some((e) => e.choices?.[0]?.finish_reason === "incomplete_reasoning")).toBe(true);
+    expect(errorEvent(raw).error.code).toBe("stream_interrupted");
+    expect(raw).not.toContain("incomplete_reasoning");
   });
 
   test("a normal completed stream carries no error event", async () => {
@@ -967,8 +1029,8 @@ describe("budget exhausted by reasoning", () => {
     const errs = errors(raw);
     expect(errs.length).toBe(1);
     expect(errs[0].error.message).toContain("max_tokens on reasoning");
-    const all = raw.split("\n").filter((l) => l.startsWith("data: ") && !l.includes("[DONE]")).map((l) => JSON.parse(l.slice(6)) as StreamEvent);
-    expect(all.some((e) => e.choices?.[0]?.finish_reason === "incomplete_reasoning")).toBe(true);
+    expect(errs[0].choices).toEqual([]);
+    expect(raw).not.toContain("incomplete_reasoning");
   });
 
   test("length with visible text is left alone (normal truncation)", async () => {
@@ -1119,7 +1181,8 @@ describe("reasoning starvation: silent recovery", () => {
   test("starvation again at low is reported, not retried forever", async () => {
     const { efforts, raw } = await drive(() => starved);
     expect(efforts).toEqual(["high", "low"]);
-    expect(parse(raw).some((e) => e.choices?.[0]?.finish_reason === "incomplete_reasoning")).toBe(true);
+    expect(parse(raw).some((e) => e.error)).toBe(true);
+    expect(raw).not.toContain("incomplete_reasoning");
   });
 });
 
@@ -1163,7 +1226,8 @@ describe("recovery ladder: per-model and bounded", () => {
     try {
       const raw = await (await post({ model: "zai-glm-5-3-flash", max_tokens: 16384, messages: [], stream: true, reasoning_effort: "max" })).text();
       expect(efforts).toEqual(["max", "high", "low"]);
-      expect(raw).toContain("incomplete_reasoning");
+      expect(raw).toContain("stream_interrupted");
+      expect(raw).not.toContain("incomplete_reasoning");
     } finally {
       globalThis.fetch = prevFetch;
     }
@@ -1239,7 +1303,8 @@ describe("recovery ladder: per-model and bounded", () => {
       const raw = await (await post({ model: "zai-glm-5-3-flash", max_tokens: 1000, messages: [], stream: true, reasoning_effort: "high" })).text();
       expect(calls).toBe(1); // no retry: text was already delivered
       expect(raw).toContain("partial text");
-      expect(raw).toContain("incomplete_reasoning");
+      expect(raw).toContain("stream_interrupted");
+      expect(raw).not.toContain("incomplete_reasoning");
     } finally {
       globalThis.fetch = prevFetch;
     }
@@ -1252,10 +1317,12 @@ describe("tool calls are never duplicated or delivered truncated", () => {
     choices?: {
       finish_reason?: string | null;
       delta?: {
+        role?: string;
         content?: string;
         tool_calls?: { index?: number; id?: string; function?: { name?: string; arguments?: string } }[];
       };
     }[];
+    usage?: unknown;
     error?: { message?: string };
   };
 
@@ -1321,7 +1388,7 @@ describe("tool calls are never duplicated or delivered truncated", () => {
     // second call is appended at the same index (that is what corrupted the JSON
     // before buffering: `{"path":"first.js"{"path":"first.js"}`).
     expect(events.flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? [])).toHaveLength(0);
-    expect(events.some((e) => e.choices?.[0]?.finish_reason === "incomplete_reasoning")).toBe(true);
+    expect(events.some((e) => e.error)).toBe(true);
   });
 
   test("a truncated tool call is retried at a lower effort before failing", async () => {
@@ -1338,14 +1405,14 @@ describe("tool calls are never duplicated or delivered truncated", () => {
     // The truncated call was held back, so the walk retried at `low`; the
     // upstream keeps truncating, so the turn finally fails.
     expect(calls).toEqual(["high", "low"]);
-    // No partial call and no usable finish ever reach the client: omp turns
-    // `incomplete_reasoning` into a failed request, so a corrupt call is never
-    // executed and a truncated file is never written.
+    // No partial call and no usable finish ever reach the client: a corrupt
+    // call is never executed and a truncated file is never written.
     expect(events.some((e) => e.choices?.[0]?.finish_reason === "tool_calls")).toBe(false);
     expect(events.flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? [])).toHaveLength(0);
     const err = events.find((e) => e.error)?.error;
     expect(err?.message).toContain("cut off by max_tokens");
-    expect(events.some((e) => e.choices?.[0]?.finish_reason === "incomplete_reasoning")).toBe(true);
+    expect(events.some((e) => e.error)).toBe(true);
+    expect(JSON.stringify(events)).not.toContain("incomplete_reasoning");
   });
 
   test("a complete tool call is forwarded untouched", async () => {
@@ -1363,6 +1430,155 @@ describe("tool calls are never duplicated or delivered truncated", () => {
     expect(args).toBe('{"path":"small.js"}');
     expect(JSON.parse(args).path).toBe("small.js");
     expect(events.some((e) => e.error)).toBe(false);
+  });
+
+  test("a tool call cut before its closing brace is repaired, not dropped", async () => {
+    // The whole point of the L2 ladder: `{"path":"big.js","content":"body"`
+    // is a complete JSON prefix whose object was never closed, so appending the
+    // missing `}` recovers a call the old code discarded as truncated. No retry
+    // happens, because there is nothing left to recover.
+    const { calls, events } = await drive(() =>
+      stream([
+        callDelta("call_R", "big.js"),
+        { id: "m", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: ',"content":"body"' } }] }, finish_reason: null }] },
+        finish("tool_calls"),
+      ]),
+    );
+    expect(calls).toEqual(["high"]);
+    const args = events
+      .flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? [])
+      .map((t) => t.function?.arguments ?? "")
+      .join("");
+    expect(JSON.parse(args)).toEqual({ path: "big.js", content: "body" });
+    expect(events.some((e) => e.error)).toBe(false);
+  });
+
+  test("a cut inside a string literal has no repair rung and is reported", async () => {
+    // Balance-only repair never edits a string: closing `"ret` would change the
+    // value the model wrote. `balanceJson` returns null, the concat rung finds
+    // nothing, so the ladder drops the call and the turn says why.
+    const { events } = await drive(() =>
+      stream([
+        callDelta("call_M", "m.js"),
+        { id: "m", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: ',"content":"function f(){ ret' } }] }, finish_reason: null }] },
+        finish("tool_calls"),
+      ]),
+    );
+    expect(events.flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? [])).toHaveLength(0);
+    const err = events.find((e) => e.error)?.error;
+    expect(err?.message).toContain("cut off by max_tokens");
+  });
+
+  test("a repaired call is delivered as one valid document, not fragments", async () => {
+    // The client concatenates every fragment it is handed, so the repaired
+    // string lands on one fragment and the rest are emptied: the concatenation
+    // is exactly one valid JSON document, never a repaired fragment appended to
+    // the original broken prefix.
+    const { events } = await drive(() =>
+      stream([
+        callDelta("call_S", "frag.js"),
+        { id: "m", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+      ]),
+    );
+    const args = events
+      .flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? [])
+      .map((t) => t.function?.arguments ?? "")
+      .join("");
+    expect(JSON.parse(args)).toEqual({ path: "frag.js" });
+  });
+
+  test("the first payload frame carries delta.role, exactly once per turn", async () => {
+    // `@ai-sdk/openai` drops content that arrives before a role: the message it
+    // would belong to does not exist yet, so the answer renders empty.
+    const { events } = await drive(() =>
+      stream([
+        { id: "m", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: null }] },
+        { id: "m", choices: [{ index: 0, delta: { content: " world" }, finish_reason: null }] },
+        finish("stop"),
+      ]),
+    );
+    const deltas = events.flatMap((e) => e.choices?.map((c) => c.delta) ?? []);
+    expect(deltas[0]?.role).toBe("assistant");
+    expect(deltas[0]?.content).toBeUndefined();
+    expect(deltas.filter((d) => d?.role === "assistant")).toHaveLength(1);
+    expect(deltas.map((d) => (typeof d?.content === "string" ? d.content : "")).join("")).toBe("hello world");
+  });
+
+  test("a retry does not send a second role frame", async () => {
+    // The role belongs to the turn, not the attempt: a retry re-opens the
+    // upstream stream but the client is still reading one assistant message.
+    let call = 0;
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (!url.startsWith(process.env.MISTRAL_BASE!)) return prevFetch(input, init);
+      call++;
+      return call === 1
+        ? stream([{ id: "m", choices: [{ index: 0, delta: {}, finish_reason: "length" }] }])
+        : stream([
+            { id: "m", choices: [{ index: 0, delta: { content: "ANSWER" }, finish_reason: null }] },
+            finish("stop"),
+          ]);
+    }) as typeof fetch;
+    try {
+      const raw = await (await post({ model: "zai-glm-5-3-flash", messages: [], stream: true, reasoning_effort: "high" })).text();
+      const events: StreamEvent[] = raw
+        .split("\n")
+        .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
+        .map((l) => JSON.parse(l.slice(6)) as StreamEvent);
+      expect(call).toBe(2);
+      expect(events.flatMap((e) => e.choices?.map((c) => c.delta) ?? []).filter((d) => d?.role === "assistant")).toHaveLength(1);
+      expect(raw).toContain("ANSWER");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  test("usage is a separate chunk after the finish, and only when requested", async () => {
+    const usage = { prompt_tokens: 7, completion_tokens: 3 };
+    const eventsFor = async (includeUsage: boolean) => {
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (!url.startsWith(process.env.MISTRAL_BASE!)) return prevFetch(input, init);
+        return stream([
+          { id: "m", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] },
+          { id: "m", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage },
+        ]);
+      }) as typeof fetch;
+      try {
+        const raw = await (
+          await post({
+            model: "mistral-large-4-0",
+            messages: [],
+            stream: true,
+            ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
+          })
+        ).text();
+        return raw
+          .split("\n")
+          .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
+          .map((l) => JSON.parse(l.slice(6)) as StreamEvent);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    };
+
+    const asked = await eventsFor(true);
+    const usageFrames = asked.filter((e) => e.usage !== undefined);
+    expect(usageFrames).toHaveLength(1);
+    // A usage chunk has no choices, and the finish frame carries no usage:
+    // an SDK reading both would count the turn twice.
+    expect(usageFrames[0].choices).toEqual([]);
+    expect(usageFrames[0].usage).toEqual(usage);
+    const finishIdx = asked.findIndex((e) => e.choices?.[0]?.finish_reason === "stop");
+    expect(finishIdx).toBeGreaterThan(-1);
+    expect(asked.indexOf(usageFrames[0])).toBeGreaterThan(finishIdx);
+    expect(asked[finishIdx].usage).toBeUndefined();
+
+    // Never asked: no usage chunk at all, even though upstream sent one.
+    const unasked = await eventsFor(false);
+    expect(unasked.some((e) => e.usage !== undefined)).toBe(false);
   });
 
   test("a thinking-only non-stream body is recognised as starvation", async () => {
@@ -1495,11 +1711,29 @@ describe("measured catalog (parity with hermes + opencode)", () => {
       for (const p of ["max_tokens", "temperature", "tools", "tool_choice", "stream"]) {
         expect(m.supported_parameters).toContain(p);
       }
-      // Strings, not numbers: consumers parseFloat them, and a numeric 0 breaks
-      // strict parsers.
-      for (const price of ["prompt", "completion", "request", "image"]) {
-        expect(typeof m.pricing[price]).toBe("string");
-      }
+      // The Vibe plan bills an allowance, not tokens: there is no per-token
+      // rate, so the row must say unknown rather than a fabricated "0" that a
+      // price-sorting picker would read as free.
+      expect(m.pricing).toBeNull();
+      expect(m.pricing_known).toBe(false);
+      expect(m.pricing_source).toBe("unknown");
+      expect(typeof m.description).toBe("string");
+      expect(m.description.length).toBeGreaterThan(0);
+      expect(typeof m.capabilities.parallel_tool_calls).toBe("boolean");
+    }
+  });
+
+  test("pricing is honestly unknown, not a fabricated zero", async () => {
+    const r = await (await fetch(`${base()}/v1/models`)).json();
+    // A subscription sells an allowance, not tokens: no per-token rate exists,
+    // so no row may claim one. `"0"` without `pricing_source:"free"` is the most
+    // damaging lie here — a price-sorting picker ranks the model as free.
+    for (const m of r.data) {
+      expect(m.pricing).toBeNull();
+      expect(m.pricing_known).toBe(false);
+      expect(m.pricing_source).toBe("unknown");
+      expect(m.pricing_known && m.pricing).toBeFalsy();
+      expect(m.description).not.toBe(m.id);
     }
   });
 
